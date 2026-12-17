@@ -31,9 +31,9 @@
 //!   `dF/dSigma` on the mesh, the drift sensitivity, and the two kernels
 //!   at a flat volatility.
 //! - [`bspline`]: the tensor-product B-spline local-volatility surface in
-//!   forward log-moneyness and time, its basis cache, projection of a
-//!   gradient field onto the basis, and the exact anisotropic `H^1`
-//!   regularizer matrix.
+//!   forward log-moneyness (optionally time-scaled, `y / sqrt(t + t0)`)
+//!   and time, its basis cache, projection of a gradient field onto the
+//!   basis, and the exact anisotropic `H^1` regularizer matrix.
 //! - [`european_surface`]: the Dupire forward equation for the dense
 //!   European surface, implied-vol inversion with effective flat rates,
 //!   and static-arbitrage scans.
@@ -65,13 +65,14 @@ pub use adjoint::{
     AdjointWorkspace, Kernels,
 };
 pub use american_iv::{
-    american_implied_vol, dea_fixed_point, vega_ratio, vega_ratio_bump, AmericanIv, DeaFixedPoint,
-    IvOutcome, IvWorkspace, VegaMethod, VegaRatio,
+    american_implied_vol, dea_fixed_point, european_model_implied_vol, intrinsic_tolerance, penalty_price_floor, vega_ratio,
+    vega_ratio_bump, AmericanIv, DeaFixedPoint, IvOutcome, IvWorkspace, VegaMethod, VegaRatio,
 };
-pub use bspline::{BSplineLocalVol, BasisCache};
+pub use bspline::{BSplineLocalVol, BasisCache, MoneynessCoordinate};
 pub use calibration::{
     american_prices, calibrate_american, calibrate_european, european_implied_vols,
-    european_prices, gauss_newton_step, identification_quotes, jacobian_rows, linearized_step,
+    european_prices, first_order_error, gauss_newton_step, identification_quotes, jacobian_rows,
+    linearized_step,
     model_prices, scaled_residuals, CalibrationConfig, CalibrationFlags, CalibrationResult,
     CaptureMeshes, JacobianSnapshot, Linearized, PathKind, PathPoint, Quote, RateInput,
     SupportGrid, SupportMap,
@@ -80,7 +81,10 @@ pub use european_surface::{
     arbitrage_scan, arbitrage_scan_quotes, dupire_forward, european_prices_backward, implied_vols,
     ArbReport, DenseSurface, DupireConfig, ForwardMarket, IvError, TermStructure,
 };
-pub use grid::{effective_rates, half_width, n_t_default, MarketSlice, Mesh};
+pub use grid::{
+    effective_rates, half_width, n_t_default, n_x_for_expiry, MarketSlice, Mesh, CELLS_PER_SD,
+    SIGMA_REF_DEFAULT,
+};
 pub use solver::{
     price_frozen, price_only, solve_backward, solve_into, Mode, QuoteSpec, Solution, Workspace,
 };

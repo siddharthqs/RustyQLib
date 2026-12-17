@@ -37,6 +37,7 @@ use super::grid::{effective_rates, MarketSlice, Mesh};
 use super::solver::{price_only, solve_into, Mode, QuoteSpec, Solution, Workspace};
 use super::vol_field::NodeField;
 use crate::core::errors::RustyQLibError;
+use crate::core::trade::PutOrCall;
 use crate::equity::blackscholes::implied_vol_from_price;
 
 /// Lower end of the volatility bracket.
@@ -60,11 +61,13 @@ const IV_FLOOR: f64 = 1e-4;
 /// Why a price has no American implied volatility (or the search failed).
 #[derive(Debug)]
 pub enum IvOutcome {
-    /// `price <= psi(S0) + PRICE_TOL_REL * S0`, or the root lies below
-    /// [`SIGMA_LO`]: the quote carries no volatility information.
+    /// `price <= psi(S0) + tol`, or the root lies below [`SIGMA_LO`]: the
+    /// quote carries no volatility information (`tol` is
+    /// [`intrinsic_tolerance`]: `PRICE_TOL_REL * S0` or the penalty floor,
+    /// whichever is larger).
     AtIntrinsic,
-    /// `price < psi(S0) - PRICE_TOL_REL * S0`: the quote is below its
-    /// intrinsic value (crossed or stale).
+    /// `price < psi(S0) - tol`: the quote is below its intrinsic value
+    /// beyond the penalty floor (crossed or stale).
     BelowIntrinsic,
     /// `P^A(SIGMA_HI) < price`: no constant volatility in the bracket
     /// reproduces the price.
@@ -211,7 +214,9 @@ fn flat_field<'a>(
 /// `market`, with the penalty rate `rho`.
 ///
 /// Pre-checks the price against the intrinsic value `psi(S0)` (tolerance
-/// `PRICE_TOL_REL * S0`), starts from the European implied volatility of
+/// [`intrinsic_tolerance`]: `PRICE_TOL_REL * S0`, widened to the penalty
+/// floor `r_max K / rho` (put) or `q_max S0 / rho` (call) so that a
+/// penalty-priced exercised quote reads `AtIntrinsic`), starts from the European implied volatility of
 /// the price at the expiry's effective flat rates, then runs a
 /// safeguarded Newton iteration with the derivative from `vega` inside
 /// the bracket `[SIGMA_LO, SIGMA_HI]`, falling back to bisection whenever
@@ -235,12 +240,14 @@ pub fn american_implied_vol(
     spec.validate(mesh)?;
     market.validate(mesh)?;
     let s0 = market.s0;
-    let tol = PRICE_TOL_REL * s0;
+    // the pre-checks allow for the penalty floor: a penalty-priced
+    // exercised quote sits below intrinsic by up to (L psi)^- / rho
+    let tol_intrinsic = intrinsic_tolerance(spec, market, rho);
     let intrinsic = spec.payoff(s0);
-    if price < intrinsic - tol {
+    if price < intrinsic - tol_intrinsic {
         return Err(IvOutcome::BelowIntrinsic);
     }
-    if price <= intrinsic + tol {
+    if price <= intrinsic + tol_intrinsic {
         return Err(IvOutcome::AtIntrinsic);
     }
     let (r_eff, q_eff, _, _) = effective_rates(mesh, market);
@@ -264,8 +271,37 @@ pub fn american_implied_vol(
             FALLBACK_START
         }
     };
-    let mode = Mode::American { rho };
+    flat_vol_search(
+        price,
+        spec,
+        market,
+        mesh,
+        Mode::American { rho },
+        vega,
+        start,
+        "American",
+        ws,
+    )
+}
 
+/// The safeguarded Newton/bisection root search of the flat-vol price of
+/// `mode` against `price` from `start`, shared by
+/// [`american_implied_vol`] and [`european_model_implied_vol`] (`label`
+/// names the model in error messages). The caller has run the price
+/// pre-checks.
+#[allow(clippy::too_many_arguments)]
+fn flat_vol_search(
+    price: f64,
+    spec: &QuoteSpec,
+    market: &MarketSlice,
+    mesh: &Mesh,
+    mode: Mode,
+    vega: VegaMethod,
+    start: f64,
+    label: &str,
+    ws: &mut IvWorkspace,
+) -> Result<AmericanIv, IvOutcome> {
+    let tol = PRICE_TOL_REL * market.s0;
     // one evaluation: price and derivative at sigma
     let mut solves = 0usize;
     let mut eval = |sigma: f64, ws: &mut IvWorkspace| -> Result<(f64, f64), RustyQLibError> {
@@ -332,7 +368,7 @@ pub fn american_implied_vol(
             // price is not attained within round-off (a kink of the
             // penalized map); report the midpoint with its residual
             return Err(IvOutcome::Error(RustyQLibError::NumericalError(format!(
-                "American implied vol bracket collapsed at sigma = {sigma} with residual {f} \
+                "{label} implied vol bracket collapsed at sigma = {sigma} with residual {f} \
                  (K = {}, T = {})",
                 spec.strike, spec.t_expiry
             ))));
@@ -357,10 +393,115 @@ pub fn american_implied_vol(
         iterations: MAX_IV_EVALUATIONS,
         residual: f64::NAN,
         reason: format!(
-            "American implied vol did not converge for K = {} T = {} (bracket [{lo}, {hi}])",
+            "{label} implied vol did not converge for K = {} T = {} (bracket [{lo}, {hi}])",
             spec.strike, spec.t_expiry
         ),
     }))
+}
+
+// ── Flat-vol European implied volatility on the mesh ─────────────────────
+
+/// The European implied volatility `sigma^E` of the paper's definition:
+/// the constant vol at which the flat-vol EUROPEAN price of the backward
+/// solver on `mesh` under `market` (its rates, carry and cash dividends)
+/// equals `price`. Unlike a Black-76 inversion on the forward, this is the
+/// flat-vol European model of the same market as [`american_implied_vol`],
+/// so `sigma^A - sigma^E` of one model price pair is the identification
+/// error of the kernel theorem (with discrete dividends the two differ:
+/// the solver's dividend jump is not a lognormal forward).
+///
+/// Pre-checks against the arbitrage bound `D(T) (K - F)^+` (put) /
+/// `D(T) (F - K)^+` (call) with the model forward `F` and discount `D`
+/// of [`effective_rates`] (tolerance `PRICE_TOL_REL * S0`):
+/// `BelowIntrinsic` below it, `AtIntrinsic` at it (or a root below
+/// [`SIGMA_LO`]), `AboveRange` above the price at [`SIGMA_HI`]. Starts
+/// from the Black inversion at `(r_eff, q_eff)` and runs the same
+/// safeguarded Newton/bisection as [`american_implied_vol`] with the
+/// European vega from `vega` (adjoint of the European solve, or bumps).
+/// The returned [`AmericanIv`] carries the European root, price and vega.
+pub fn european_model_implied_vol(
+    price: f64,
+    spec: &QuoteSpec,
+    market: &MarketSlice,
+    mesh: &Mesh,
+    vega: VegaMethod,
+    ws: &mut IvWorkspace,
+) -> Result<AmericanIv, IvOutcome> {
+    if !price.is_finite() {
+        return Err(IvOutcome::Error(RustyQLibError::invalid_input(
+            "price",
+            format!("option price must be finite, got {price}"),
+        )));
+    }
+    spec.validate(mesh)?;
+    market.validate(mesh)?;
+    let s0 = market.s0;
+    let tol = PRICE_TOL_REL * s0;
+    let (r_eff, q_eff, forward, df) = effective_rates(mesh, market);
+    let bound = match spec.right {
+        PutOrCall::Put => df * (spec.strike - forward).max(0.0),
+        PutOrCall::Call => df * (forward - spec.strike).max(0.0),
+    };
+    if price < bound - tol {
+        return Err(IvOutcome::BelowIntrinsic);
+    }
+    if price <= bound + tol {
+        return Err(IvOutcome::AtIntrinsic);
+    }
+    let start = if q_eff.is_finite() {
+        match implied_vol_from_price(
+            s0,
+            spec.strike,
+            r_eff,
+            q_eff,
+            mesh.t_expiry,
+            price,
+            spec.right,
+        ) {
+            Ok(v) => v.clamp(SIGMA_LO, SIGMA_HI),
+            Err(_) => FALLBACK_START,
+        }
+    } else {
+        FALLBACK_START
+    };
+    flat_vol_search(
+        price,
+        spec,
+        market,
+        mesh,
+        Mode::European,
+        vega,
+        start,
+        "European model",
+        ws,
+    )
+}
+
+/// The penalty floor of the American price below intrinsic: the penalized
+/// price undershoots `psi` by at most `(L psi)^- / rho`, i.e. `r_max K /
+/// rho` for a put and `q_max S0 / rho` for a call (`r_max`, `q_max` the
+/// largest non-negative per-step rate and carry of `market`).
+pub fn penalty_price_floor(spec: &QuoteSpec, market: &MarketSlice, rho: f64) -> f64 {
+    if !(rho.is_finite() && rho > 0.0) {
+        return 0.0;
+    }
+    let max_pos = |v: &[f64]| {
+        v.iter()
+            .copied()
+            .filter(|x| x.is_finite())
+            .fold(0.0, f64::max)
+    };
+    match spec.right {
+        PutOrCall::Put => max_pos(&market.rate) * spec.strike / rho,
+        PutOrCall::Call => max_pos(&market.carry) * market.s0 / rho,
+    }
+}
+
+/// Tolerance of the intrinsic pre-checks of [`american_implied_vol`]:
+/// `max(PRICE_TOL_REL S0, penalty_price_floor + 1e-12 S0)`.
+pub fn intrinsic_tolerance(spec: &QuoteSpec, market: &MarketSlice, rho: f64) -> f64 {
+    let s0 = market.s0;
+    (PRICE_TOL_REL * s0).max(penalty_price_floor(spec, market, rho) + 1e-12 * s0)
 }
 
 /// Price-only flat-vol solve through the workspace's field buffer.
@@ -719,6 +860,87 @@ mod tests {
     }
 
     #[test]
+    fn penalty_priced_exercised_quotes_read_at_intrinsic_and_one_tick_above_converges() {
+        // a penalized American price of an exercised quote sits below
+        // intrinsic by up to r K / rho (put) or q S0 / rho (call): far more
+        // than PRICE_TOL_REL * S0 at short expiries
+        let t = 1.0 / 52.0;
+        let mesh = mesh_for(t, 400, 40);
+        let mut ws = IvWorkspace::new();
+        let mut solver_ws = Workspace::new();
+        let mode = Mode::American { rho: RHO_DEFAULT };
+        let cases = [
+            // (r, q, K, right)
+            (0.04, 0.0, 130.0, PutOrCall::Put),
+            (0.04, 0.0, 120.0, PutOrCall::Put),
+            (0.06, 0.01, 140.0, PutOrCall::Put),
+            (0.01, 0.08, 70.0, PutOrCall::Call),
+            (0.0, 0.10, 75.0, PutOrCall::Call),
+        ];
+        let mut below_old_tol = 0;
+        for &(r, q, k, right) in &cases {
+            let market = MarketSlice::flat(&mesh, S0, r, q, &[]);
+            let spec = QuoteSpec::new(k, t, right);
+            let intrinsic = spec.payoff(S0);
+            let field = mesh.node_field(&FlatVol(0.2));
+            let price = price_only(&mesh, &spec, &field, &market, mode, &mut solver_ws).unwrap();
+            let floor = penalty_price_floor(&spec, &market, RHO_DEFAULT);
+            assert!(
+                price >= intrinsic - floor - 1e-12 * S0,
+                "K = {k} {right:?}: price {price} below intrinsic {intrinsic} by more than the floor {floor}"
+            );
+            if price < intrinsic - PRICE_TOL_REL * S0 {
+                below_old_tol += 1;
+            }
+            let res = american_implied_vol(
+                price,
+                &spec,
+                &market,
+                &mesh,
+                RHO_DEFAULT,
+                VegaMethod::Adjoint,
+                &mut ws,
+            );
+            assert!(
+                matches!(res, Err(IvOutcome::AtIntrinsic)),
+                "K = {k} {right:?} priced at intrinsic ({:.3e} from psi, floor {floor:.3e}): {res:?}",
+                price - intrinsic
+            );
+            // one tick above intrinsic carries vol information
+            let tick = intrinsic + 0.01;
+            let iv = american_implied_vol(
+                tick,
+                &spec,
+                &market,
+                &mesh,
+                RHO_DEFAULT,
+                VegaMethod::Adjoint,
+                &mut ws,
+            )
+            .unwrap_or_else(|o| panic!("K = {k} {right:?} one tick above intrinsic: {o}"));
+            assert!(
+                (iv.price - tick).abs() <= PRICE_TOL_REL * S0 && iv.sigma > SIGMA_LO,
+                "K = {k} {right:?}: {iv:?}"
+            );
+            // genuinely below intrinsic stays BelowIntrinsic
+            let res = american_implied_vol(
+                intrinsic - 0.01,
+                &spec,
+                &market,
+                &mesh,
+                RHO_DEFAULT,
+                VegaMethod::Adjoint,
+                &mut ws,
+            );
+            assert!(matches!(res, Err(IvOutcome::BelowIntrinsic)), "{res:?}");
+        }
+        assert!(
+            below_old_tol >= 2,
+            "the case exercises the penalty floor: {below_old_tol} quotes below psi - 1e-10 S0"
+        );
+    }
+
+    #[test]
     fn vega_ratio_from_the_adjoint_matches_bumps_and_is_one_for_a_no_carry_call() {
         let mesh = mesh_for(0.5, 200, 60);
         let market = MarketSlice::flat(&mesh, S0, 0.04, 0.0, &[]);
@@ -896,5 +1118,106 @@ mod tests {
             fp.left_domain || (!fp.converged && (fp.sigma - sigma_true).abs() > 0.01),
             "repelling fixed point should leave the domain or diverge: {fp:?}"
         );
+    }
+
+    #[test]
+    fn european_model_iv_round_trips_flat_vol_prices_with_and_without_dividends() {
+        let mut ws = IvWorkspace::new();
+        let mut solver_ws = Workspace::new();
+        for divs in [vec![], vec![(0.2, 1.5)], vec![(0.1, 1.0), (0.35, 2.0)]] {
+            let l = half_width(0.3, 0.5, 0.08, S0, 0.6 * S0, 1.5 * S0);
+            let mesh = Mesh::new(S0, l, 200, 0.5, 60, &divs).unwrap();
+            let market = MarketSlice::flat(&mesh, S0, 0.04, 0.01, &divs);
+            for &(k, right) in &[
+                (85.0, PutOrCall::Put),
+                (100.0, PutOrCall::Put),
+                (115.0, PutOrCall::Put),
+                (90.0, PutOrCall::Call),
+                (110.0, PutOrCall::Call),
+            ] {
+                for &sigma in &[0.12, 0.25, 0.6] {
+                    let spec = QuoteSpec::new(k, 0.5, right);
+                    let field = mesh.node_field(&FlatVol(sigma));
+                    let price = price_only(
+                        &mesh,
+                        &spec,
+                        &field,
+                        &market,
+                        Mode::European,
+                        &mut solver_ws,
+                    )
+                    .unwrap();
+                    for method in [VegaMethod::Adjoint, VegaMethod::Bump(BUMP_H)] {
+                        let iv = european_model_implied_vol(
+                            price, &spec, &market, &mesh, method, &mut ws,
+                        )
+                        .unwrap_or_else(|o| {
+                            panic!("divs {divs:?} K = {k} sigma = {sigma} {method:?}: {o}")
+                        });
+                        assert!(
+                            (iv.sigma - sigma).abs() < 1e-8,
+                            "divs {divs:?} K = {k} {right:?} sigma = {sigma} {method:?}:                              recovered {} in {} solves",
+                            iv.sigma,
+                            iv.solves
+                        );
+                        assert!(iv.vega > 0.0 && iv.solves <= 24, "{iv:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn european_model_iv_matches_black_scholes_without_dividends() {
+        // a closed-form Black-Scholes price inverted with the mesh's own
+        // flat-vol European solver: equal up to the PDE discretization
+        let t = 0.5;
+        let l = half_width(0.3, t, 0.08, S0, 0.6 * S0, 1.5 * S0);
+        let mesh = Mesh::new(S0, l, 1600, t, 400, &[]).unwrap();
+        let (r, q) = (0.04, 0.02);
+        let market = MarketSlice::flat(&mesh, S0, r, q, &[]);
+        let mut ws = IvWorkspace::new();
+        let mut worst = 0.0f64;
+        for &(k, right) in &[
+            (90.0, PutOrCall::Put),
+            (100.0, PutOrCall::Put),
+            (100.0, PutOrCall::Call),
+            (110.0, PutOrCall::Call),
+        ] {
+            for &sigma in &[0.2, 0.4] {
+                let spec = QuoteSpec::new(k, t, right);
+                let price = bs_price(S0, k, r, q, sigma, t, right);
+                let iv = european_model_implied_vol(
+                    price,
+                    &spec,
+                    &market,
+                    &mesh,
+                    VegaMethod::Adjoint,
+                    &mut ws,
+                )
+                .unwrap();
+                worst = worst.max((iv.sigma - sigma).abs());
+            }
+        }
+        assert!(worst < 1e-6, "worst |sigma^E_model - sigma_BS| = {worst:e}");
+    }
+
+    #[test]
+    fn european_model_iv_reports_arbitrage_bound_outcomes() {
+        let divs = [(0.2, 2.0)];
+        let l = half_width(0.3, 0.5, 0.08, S0, 0.6 * S0, 1.5 * S0);
+        let mesh = Mesh::new(S0, l, 120, 0.5, 40, &divs).unwrap();
+        let market = MarketSlice::flat(&mesh, S0, 0.05, 0.0, &divs);
+        let (_, _, forward, df) = effective_rates(&mesh, &market);
+        let mut ws = IvWorkspace::new();
+        let put = QuoteSpec::new(140.0, 0.5, PutOrCall::Put);
+        let bound = df * (140.0 - forward);
+        let r = european_model_implied_vol(bound, &put, &market, &mesh, VegaMethod::Adjoint, &mut ws);
+        assert!(matches!(r, Err(IvOutcome::AtIntrinsic)), "{r:?}");
+        let r = european_model_implied_vol(bound - 0.5, &put, &market, &mesh, VegaMethod::Adjoint, &mut ws);
+        assert!(matches!(r, Err(IvOutcome::BelowIntrinsic)), "{r:?}");
+        let call = QuoteSpec::new(100.0, 0.5, PutOrCall::Call);
+        let r = european_model_implied_vol(forward * df, &call, &market, &mesh, VegaMethod::Adjoint, &mut ws);
+        assert!(matches!(r, Err(IvOutcome::AboveRange)), "{r:?}");
     }
 }

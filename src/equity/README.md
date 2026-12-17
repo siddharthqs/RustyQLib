@@ -74,6 +74,20 @@ integration — the ratio every calibration loop inherits.
 | Surface tools | `vol_surface.rs`, `surface_repair.rs`, `smoothed_surface.rs`, `usability.rs` | Build, repair, smooth, and score a surface |
 | Processes | `processes.rs` | `StochasticProcess` implementations feeding the MC engine |
 
+## Volatility econometrics (`volatility/`)
+
+The time-series counterpart of the model zoo: volatility of the **spot**
+estimated and forecast from the stock's own return history. GARCH(p,q) /
+GJR-GARCH / EGARCH with normal, Student-t or GED innovations by maximum
+likelihood (Hessian and sandwich standard errors, variance targeting,
+`arch`-compatible initialization); realized variance, bipower variation and the
+Parkinson / Garman-Klass / Rogers-Satchell / Yang-Zhang range estimators from
+OHLC bars; HAR-RV and the log-linear Realized GARCH; analytic and simulated
+multi-step variance forecasts with their term structure, conditional VaR / ES,
+and forecast evaluation (QLIKE, Diebold-Mariano, Mincer-Zarnowitz, residual
+diagnostics, a rolling out-of-sample harness). See
+[`volatility/README.md`](volatility/README.md).
+
 ## The spine
 
 - **`builder.rs`** — fluent `EquityOptionBuilder`; validates every input and

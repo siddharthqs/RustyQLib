@@ -6,9 +6,17 @@
 //! - **Arithmetic average price**: Turnbull-Wakeman (1991) lognormal
 //!   moment-matching approximation, continuous averaging.
 //!
-//! Both assume the averaging period spans the whole life of the option and
-//! has not yet started. Floating-strike (average strike) Asians have no
-//! implemented closed form and price on the Monte Carlo engine.
+//! - **Geometric average strike**: exact closed form (a Margrabe-style
+//!   exchange between the terminal spot and the geometric average),
+//!   discrete or continuous averaging.
+//! - **Arithmetic average strike**: the Henderson-Wojakowski (2002)
+//!   symmetry turns it into an average-price option with `r` and `q`
+//!   swapped, then priced by Turnbull-Wakeman; continuous averaging.
+//!
+//! All four assume the averaging period spans the whole life of the
+//! option and has not yet started. The Monte Carlo engine prices every
+//! combination on discretely monitored paths, with the geometric average
+//! as a control variate for the arithmetic fixed-strike case.
 
 use crate::core::trade::PutOrCall;
 use crate::core::utils::{norm_cdf, ContractStyle};

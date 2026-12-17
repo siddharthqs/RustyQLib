@@ -37,6 +37,27 @@
 //! 4-point Gauss–Legendre rule per knot interval (cubic times cubic is
 //! degree 6; the rule is exact to degree 7). No Cholesky of `Q` is taken
 //! here: the calibration adds `alpha Q` to its normal matrix directly.
+//!
+//! Optional time-scaled moneyness coordinate ([`MoneynessCoordinate`]):
+//!
+//! ```text
+//! Log (default):        u = y                    = x - ln F_ref(t)
+//! TimeScaled { t0 }:    u = y / sqrt(t + t0)     (t clamped to [0, t_max])
+//! Surface:              Sigma(x, t) = sum theta[a * n_t_basis + b] B_a(u) C_b(t)
+//!                       with u clamped to [u_min, u_max] (the "y range")
+//! Regularizer:          theta^T Q theta = int int lambda_y (d_u Sigma)^2 + lambda_t (d_t Sigma)^2
+//!                       over the (u, t) rectangle [u_min, u_max] x [0, t_max]
+//! ```
+//!
+//! With the time-scaled coordinate a uniform knot grid in `u` is a knot
+//! grid in `y` whose spacing shrinks like `sqrt(t + t0)`: the short
+//! expiries' smiles (width ~ `sigma sqrt(T)`) get as many knots as the
+//! long ones'. The regularizer is the exact anisotropic `H^1` energy in
+//! the `(u, t)` coordinates (a modelling choice: `d_t` is taken at fixed
+//! scaled moneyness `u`, not at fixed `y`), so the Kronecker formula and
+//! the Greville identities hold verbatim in `u`. Every map from `(x, t)`
+//! to the basis (`vol`, `node_field`, [`BasisCache`], `projection_of`)
+//! goes through the same coordinate.
 
 use super::vol_field::{NodeField, VolField};
 use crate::core::errors::RustyQLibError;
@@ -65,6 +86,70 @@ pub const PROJECTION_SUBDIVISIONS: usize = 4;
 
 /// Polynomial degree of the basis.
 const DEGREE: usize = 3;
+
+// ── Moneyness coordinate ────────────────────────────────────────────────
+
+/// The moneyness coordinate `u` of the B-spline basis, as a function of
+/// the forward log-moneyness `y = x - ln F_ref(t)` and time.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum MoneynessCoordinate {
+    /// `u = y` (the default; the paper's original basis).
+    #[default]
+    Log,
+    /// `u = y / sqrt(t + t0)` with `t` clamped to `[0, t_max]` and
+    /// `t0 > 0` (years): a uniform knot grid in `u` scales its `y`
+    /// spacing with `sqrt(t + t0)`.
+    TimeScaled {
+        /// Time offset (years), finite and positive.
+        t0: f64,
+    },
+}
+
+impl MoneynessCoordinate {
+    /// `du/dy` at time `t` (already clamped by the caller): `1` for
+    /// [`MoneynessCoordinate::Log`], `1 / sqrt(t + t0)` otherwise.
+    #[inline]
+    pub fn scale(&self, t: f64) -> f64 {
+        match *self {
+            MoneynessCoordinate::Log => 1.0,
+            MoneynessCoordinate::TimeScaled { t0 } => 1.0 / (t.max(0.0) + t0).sqrt(),
+        }
+    }
+
+    /// `u(y, t)` (unclamped).
+    #[inline]
+    pub fn to_coordinate(&self, y: f64, t: f64) -> f64 {
+        match *self {
+            MoneynessCoordinate::Log => y,
+            MoneynessCoordinate::TimeScaled { .. } => y * self.scale(t),
+        }
+    }
+
+    /// The inverse map `y(u, t)`.
+    #[inline]
+    pub fn to_log_moneyness(&self, u: f64, t: f64) -> f64 {
+        match *self {
+            MoneynessCoordinate::Log => u,
+            MoneynessCoordinate::TimeScaled { t0 } => u * (t.max(0.0) + t0).sqrt(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), RustyQLibError> {
+        match *self {
+            MoneynessCoordinate::Log => Ok(()),
+            MoneynessCoordinate::TimeScaled { t0 } => {
+                if t0.is_finite() && t0 > 0.0 {
+                    Ok(())
+                } else {
+                    Err(RustyQLibError::invalid_input(
+                        "coordinate",
+                        "the time offset t0 of the time-scaled coordinate must be finite and positive",
+                    ))
+                }
+            }
+        }
+    }
+}
 
 // ── Gauss–Legendre ──────────────────────────────────────────────────────
 
@@ -266,9 +351,84 @@ pub struct BSplineLocalVol {
     /// Coefficient bounds `(sigma_min, sigma_max)` used by
     /// [`BSplineLocalVol::clamp_theta`].
     pub bounds: (f64, f64),
+    /// The moneyness coordinate of the `y` axis (default
+    /// [`MoneynessCoordinate::Log`]).
+    coordinate: MoneynessCoordinate,
 }
 
 impl BSplineLocalVol {
+    /// [`BSplineLocalVol::new`] in the moneyness coordinate `coordinate`:
+    /// the `n_y` functions are uniform on `[u_min, u_max]` in the
+    /// coordinate `u` (for [`MoneynessCoordinate::TimeScaled`] a range in
+    /// scaled moneyness `y / sqrt(t + t0)`, e.g. `[-3, 2.5]`).
+    pub fn new_with_coordinate(
+        n_y: usize,
+        u_min: f64,
+        u_max: f64,
+        t_breakpoints: &[f64],
+        t_max: f64,
+        f_ref: Vec<(f64, f64)>,
+        coordinate: MoneynessCoordinate,
+    ) -> Result<Self, RustyQLibError> {
+        coordinate.validate()?;
+        let mut s = Self::new(n_y, u_min, u_max, t_breakpoints, t_max, f_ref)?;
+        s.coordinate = coordinate;
+        Ok(s)
+    }
+
+    /// [`BSplineLocalVol::flat`] in the moneyness coordinate `coordinate`
+    /// (see [`BSplineLocalVol::new_with_coordinate`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flat_with_coordinate(
+        sigma0: f64,
+        n_y: usize,
+        u_min: f64,
+        u_max: f64,
+        t_breakpoints: &[f64],
+        t_max: f64,
+        f_ref: Vec<(f64, f64)>,
+        coordinate: MoneynessCoordinate,
+    ) -> Result<Self, RustyQLibError> {
+        coordinate.validate()?;
+        let mut s = Self::flat(sigma0, n_y, u_min, u_max, t_breakpoints, t_max, f_ref)?;
+        s.coordinate = coordinate;
+        Ok(s)
+    }
+
+    /// The moneyness coordinate of the `y` axis.
+    #[inline]
+    pub fn coordinate(&self) -> MoneynessCoordinate {
+        self.coordinate
+    }
+
+    /// `du/dy` at time `t` (`t` clamped to `[0, t_max]`).
+    #[inline]
+    fn coordinate_scale(&self, t: f64) -> f64 {
+        self.coordinate.scale(t.clamp(0.0, self.t_max()))
+    }
+
+    /// The surface coordinate of a forward log-moneyness `y` at time `t`,
+    /// clamped to the domain (`y` itself for the default coordinate).
+    #[inline]
+    pub fn coordinate_of_y(&self, y: f64, t: f64) -> f64 {
+        let (u_min, u_max) = self.y_range();
+        (y * self.coordinate_scale(t)).clamp(u_min, u_max)
+    }
+
+    /// The forward log-moneyness of a surface coordinate `u` at time `t`
+    /// (the inverse of [`BSplineLocalVol::coordinate_of_y`] inside the
+    /// domain; `t` clamped to `[0, t_max]`).
+    #[inline]
+    pub fn log_moneyness_of(&self, u: f64, t: f64) -> f64 {
+        u / self.coordinate_scale(t)
+    }
+
+    /// `Sigma` at forward log-moneyness `y = ln(S / F_ref(t))` and time `t`
+    /// (the display-grid evaluation; equals
+    /// [`BSplineLocalVol::evaluate_yt`] for the default coordinate).
+    pub fn evaluate_at_log_moneyness(&self, y: f64, t: f64) -> f64 {
+        self.evaluate_yt(self.coordinate_of_y(y, t), t)
+    }
     /// Build a surface with all coefficients zero.
     ///
     /// - `n_y >= 4` basis functions, uniform interior knots on
@@ -348,6 +508,7 @@ impl BSplineLocalVol {
             theta: vec![0.0; n_y * n_t_basis],
             f_ref,
             bounds: (SIGMA_MIN, SIGMA_MAX),
+            coordinate: MoneynessCoordinate::Log,
         })
     }
 
@@ -449,7 +610,9 @@ impl BSplineLocalVol {
         &self.t_knots
     }
 
-    /// `(y_min, y_max)`.
+    /// `(y_min, y_max)`: the domain of the surface coordinate (forward
+    /// log-moneyness for the default coordinate, scaled moneyness for
+    /// [`MoneynessCoordinate::TimeScaled`]).
     #[inline]
     pub fn y_range(&self) -> (f64, f64) {
         (self.y_knots[0], self.y_knots[self.n_y])
@@ -501,12 +664,13 @@ impl BSplineLocalVol {
         v0 + (v1 - v0) * (t - t0) / (t1 - t0)
     }
 
-    /// Forward log-moneyness `y = x - ln F_ref(t)` clamped to
-    /// `[y_min, y_max]`.
+    /// The surface coordinate at `(x, t)`, clamped to `[y_min, y_max]`:
+    /// the forward log-moneyness `y = x - ln F_ref(t)` for the default
+    /// coordinate, `y / sqrt(t + t0)` for
+    /// [`MoneynessCoordinate::TimeScaled`].
     #[inline]
     pub fn y_of(&self, x: f64, t: f64) -> f64 {
-        let (y_min, y_max) = self.y_range();
-        (x - self.ln_f_ref(t)).clamp(y_min, y_max)
+        self.coordinate_of_y(x - self.ln_f_ref(t), t)
     }
 
     /// The four nonzero `y` basis functions at `y` (clamped to the
@@ -575,9 +739,10 @@ impl BSplineLocalVol {
         for &t in t_mid {
             let (it, bt) = self.basis_t(t);
             let lf = self.ln_f_ref(t);
+            let sc = self.coordinate_scale(t);
             let (y_min, y_max) = self.y_range();
             for &x in x_nodes {
-                let (iy, by) = self.basis_y((x - lf).clamp(y_min, y_max));
+                let (iy, by) = self.basis_y(((x - lf) * sc).clamp(y_min, y_max));
                 let mut acc = 0.0;
                 for (a, &bya) in by.iter().enumerate() {
                     let row = iy[a] * nt + it[0];
@@ -654,8 +819,9 @@ impl BSplineLocalVol {
 
     /// Least-squares projection of an arbitrary field onto the basis:
     /// the coefficients (index `j_y * n_t_basis + j_t`) minimising
-    /// `int int (Sigma_theta(y, t) - field(y + ln F(t), t))^2` over the
-    /// domain, with the integral taken by a composite 4-point Gauss rule
+    /// `int int (Sigma_theta(u, t) - field(y(u, t) + ln F(t), t))^2 du dt`
+    /// over the domain in the surface coordinate `u` (`y(u, t) = u` for the
+    /// default coordinate), with the integral taken by a composite 4-point Gauss rule
     /// ([`PROJECTION_SUBDIVISIONS`] subintervals per knot interval on each
     /// axis). `f_ref` is the forward table used to map `y` back to the
     /// field's `x` (`None`: this surface's own table); pass the truth's
@@ -723,7 +889,7 @@ impl BSplineLocalVol {
             let t = pt.0;
             let lf = ln_f(t);
             for (py, (iy, by)) in y_pts.iter().zip(&y_basis) {
-                let f = field.vol(py.0 + lf, t);
+                let f = field.vol(self.log_moneyness_of(py.0, t) + lf, t);
                 if !f.is_finite() {
                     return Err(RustyQLibError::NumericalError(format!(
                         "projection_of: field is not finite at y = {}, t = {}",
@@ -877,8 +1043,9 @@ impl BasisCache {
             t_first.push(it[0]);
             t_vals.push(bt);
             let lf = surface.ln_f_ref(t);
+            let sc = surface.coordinate_scale(t);
             for &x in x_nodes {
-                let (iy, by) = surface.basis_y((x - lf).clamp(y_min, y_max));
+                let (iy, by) = surface.basis_y(((x - lf) * sc).clamp(y_min, y_max));
                 y_first.push(iy[0]);
                 y_vals.push(by);
             }
@@ -1625,6 +1792,222 @@ mod tests {
             basis.projection_of(&truth, Some(&[])).is_err(),
             "empty f_ref rejected"
         );
+    }
+
+    // ── time-scaled coordinate u = y / sqrt(t + t0) ────────────────────
+
+    const T0: f64 = 1.0 / 52.0;
+
+    /// 16 functions on u in [-3, 2.5], the default time knots, the
+    /// forward of [`surface`], coordinate u = y / sqrt(t + 1/52).
+    fn surface_ts() -> BSplineLocalVol {
+        let f_ref = vec![(0.0, 4.6), (0.5, 4.61), (1.1, 4.622)];
+        BSplineLocalVol::flat_with_coordinate(
+            0.2,
+            16,
+            -3.0,
+            2.5,
+            &DEFAULT_T_BREAKPOINTS,
+            DEFAULT_T_MAX,
+            f_ref,
+            MoneynessCoordinate::TimeScaled { t0: T0 },
+        )
+        .unwrap()
+    }
+
+    /// The coordinate computed independently of the surface's helpers.
+    fn u_direct(s: &BSplineLocalVol, x: f64, t: f64) -> f64 {
+        let lf = interp_table(s.f_ref(), t);
+        let tc = t.clamp(0.0, s.t_max());
+        ((x - lf) / (tc + T0).sqrt()).clamp(-3.0, 2.5)
+    }
+
+    #[test]
+    fn time_scaled_coordinate_maps_inverts_and_keeps_the_partition_of_unity() {
+        // the default coordinate is unchanged
+        assert_eq!(surface().coordinate(), MoneynessCoordinate::Log);
+        assert_eq!(MoneynessCoordinate::default(), MoneynessCoordinate::Log);
+        // bad offsets are rejected
+        for t0 in [0.0, -0.1, f64::NAN, f64::INFINITY] {
+            let r = BSplineLocalVol::new_with_coordinate(
+                16,
+                -3.0,
+                2.5,
+                &DEFAULT_T_BREAKPOINTS,
+                DEFAULT_T_MAX,
+                vec![(0.0, 0.0)],
+                MoneynessCoordinate::TimeScaled { t0 },
+            );
+            assert!(r.is_err(), "t0 = {t0} must be rejected");
+        }
+        let s = surface_ts();
+        assert_eq!(s.coordinate(), MoneynessCoordinate::TimeScaled { t0: T0 });
+        assert_eq!(s.y_range(), (-3.0, 2.5));
+        let mut rng = Lcg(41);
+        for _ in 0..2000 {
+            let x = 3.6 + 2.0 * rng.next_f64();
+            let t = 1.3 * rng.next_f64();
+            let u = s.y_of(x, t);
+            assert!(
+                (u - u_direct(&s, x, t)).abs() < 1e-14,
+                "y_of is the clamped scaled moneyness at ({x}, {t})"
+            );
+            // inverse map inside the domain
+            let y = x - s.ln_f_ref(t);
+            let uu = s.coordinate_of_y(y, t);
+            if uu > -3.0 && uu < 2.5 {
+                assert!(
+                    (s.log_moneyness_of(uu, t) - y).abs() < 1e-13,
+                    "round trip y -> u -> y"
+                );
+            }
+            // a flat coefficient vector is the flat surface (partition of unity)
+            assert!((s.vol(x, t) - 0.2).abs() < 1e-14, "flat surface");
+            let (_, by) = s.basis_y(u);
+            assert!(by.iter().all(|&b| b >= 0.0), "nonnegative basis");
+            assert!((by.iter().sum::<f64>() - 1.0).abs() < 1e-14, "partition of unity");
+            assert!(
+                (s.evaluate_at_log_moneyness(y, t) - s.vol(x, t)).abs() < 1e-15,
+                "display evaluation at physical y"
+            );
+        }
+        // the Log coordinate's display evaluation is evaluate_yt itself
+        let mut l = surface();
+        for v in l.theta.iter_mut() {
+            *v = 0.1 + 0.4 * rng.next_f64();
+        }
+        for i in 0..50 {
+            let y = -1.2 + 2.2 * i as f64 / 49.0;
+            assert_eq!(l.evaluate_at_log_moneyness(y, 0.3), l.evaluate_yt(y, 0.3));
+        }
+    }
+
+    #[test]
+    fn time_scaled_node_field_and_projection_match_the_direct_sums() {
+        let mut s = surface_ts();
+        let mut rng = Lcg(43);
+        for v in s.theta.iter_mut() {
+            *v = 0.1 + 0.4 * rng.next_f64();
+        }
+        // nodes reach both clamped wings at small t
+        let x_nodes: Vec<f64> = (0..=80).map(|i| 3.9 + 0.017 * i as f64).collect();
+        let t_mid: Vec<f64> = (0..37).map(|n| (n as f64 + 0.5) * 0.9 / 37.0).collect();
+        let nf = s.node_field(&x_nodes, &t_mid);
+        let cache = s.basis_cache(&x_nodes, &t_mid);
+        let nf2 = s.node_field_from_cache(&cache);
+        for (n, &t) in t_mid.iter().enumerate() {
+            for (j, &x) in x_nodes.iter().enumerate() {
+                let u = u_direct(&s, x, t);
+                let direct = s.evaluate_yt(u, t);
+                assert!((nf.at(n, j) - direct).abs() < 1e-14, "node_field at ({n}, {j})");
+                assert!((nf2.at(n, j) - direct).abs() < 1e-14, "cached node field at ({n}, {j})");
+                assert!((s.vol(x, t) - direct).abs() < 1e-14, "vol at ({n}, {j})");
+                let (iy, by) = s.basis_y(u);
+                let pairs = cache.y_pairs(n, j);
+                for r in 0..4 {
+                    assert_eq!(pairs[r].0, iy[r], "cached index");
+                    // (x - lf) * (1/sqrt) vs (x - lf) / sqrt: an ulp of u
+                    assert!((pairs[r].1 - by[r]).abs() < 1e-13, "cached value");
+                }
+            }
+        }
+        // project == direct double sum of g B_m(u_{j,n}, t_n)
+        let g: Vec<f64> = (0..81 * 37).map(|_| rng.next_f64() - 0.5).collect();
+        let proj = s.project(&g, &cache);
+        let mut direct = vec![0.0; s.len()];
+        for (n, &t) in t_mid.iter().enumerate() {
+            let (it, bt) = s.basis_t(t);
+            for (j, &x) in x_nodes.iter().enumerate() {
+                let (iy, by) = s.basis_y(u_direct(&s, x, t));
+                for a in 0..4 {
+                    for b in 0..4 {
+                        direct[s.index(iy[a], it[b])] += g[n * 81 + j] * by[a] * bt[b];
+                    }
+                }
+            }
+        }
+        let scale = max_abs(&direct).max(1.0);
+        for m in 0..s.len() {
+            assert!(
+                (proj[m] - direct[m]).abs() < 1e-12 * scale,
+                "project vs direct sum at {m}: {} vs {}",
+                proj[m],
+                direct[m]
+            );
+        }
+        let pairing: f64 = g.iter().zip(&nf.values).map(|(a, b)| a * b).sum();
+        let via_proj: f64 = proj.iter().zip(&s.theta).map(|(a, b)| a * b).sum();
+        assert!((pairing - via_proj).abs() < 1e-11, "chain rule: {pairing} vs {via_proj}");
+    }
+
+    #[test]
+    fn time_scaled_greville_identities_hold_in_the_scaled_coordinate() {
+        let s = surface_ts();
+        let (lambda_y, lambda_t) = (0.7, 0.3);
+        let q = s.regularizer_matrix(lambda_y, lambda_t);
+        let m = s.len();
+        let area = 5.5 * s.t_max();
+        let xi = s.greville_y();
+        let tau = s.greville_t();
+        let (c1, c2) = (1.7, -0.9);
+        let mut theta_y = vec![0.0; m];
+        let mut theta_t = vec![0.0; m];
+        for a in 0..s.n_y() {
+            for b in 0..s.n_t_basis() {
+                theta_y[s.index(a, b)] = c1 * xi[a];
+                theta_t[s.index(a, b)] = c2 * tau[b];
+            }
+        }
+        // the energies are exact in (u, t): lambda c^2 |rectangle|
+        let ry = quad(&q, &theta_y);
+        let expect_y = lambda_y * c1 * c1 * area;
+        assert!(((ry - expect_y) / expect_y).abs() < 1e-11, "u identity: {ry} vs {expect_y}");
+        let rt = quad(&q, &theta_t);
+        let expect_t = lambda_t * c2 * c2 * area;
+        assert!(((rt - expect_t) / expect_t).abs() < 1e-11, "t identity: {rt} vs {expect_t}");
+        // theta = c1 xi reproduces Sigma = c1 u(x, t) exactly at physical
+        // points; theta = c2 tau reproduces c2 t
+        let sy = s.clone().with_theta(theta_y).unwrap();
+        let st = s.clone().with_theta(theta_t).unwrap();
+        let mut rng = Lcg(47);
+        for _ in 0..1000 {
+            let x = 3.9 + 1.4 * rng.next_f64();
+            let t = 1.05 * rng.next_f64();
+            let u = u_direct(&s, x, t);
+            assert!((sy.vol(x, t) - c1 * u).abs() < 1e-13, "linear in u at ({x}, {t})");
+            assert!((st.vol(x, t) - c2 * t).abs() < 1e-13, "linear in t at ({x}, {t})");
+        }
+    }
+
+    #[test]
+    fn time_scaled_projection_recovers_surfaces_in_the_span() {
+        let mut truth = surface_ts();
+        let mut rng = Lcg(53);
+        for v in truth.theta.iter_mut() {
+            *v = 0.15 + 0.3 * rng.next_f64();
+        }
+        let basis = surface_ts();
+        let theta = basis.projection_of(&truth, None).unwrap();
+        let err = theta
+            .iter()
+            .zip(&truth.theta)
+            .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+        assert!(err < 1e-10, "projection recovers the coefficients: {err}");
+        // a callback linear in the scaled moneyness of a foreign forward
+        let other = vec![(0.0, 1.0), (1.1, 1.05)];
+        let of = other.clone();
+        let cb = CallbackVol::new(move |x, t| {
+            0.3 - 0.05 * (x - interp_table(&of, t)) / (t.clamp(0.0, DEFAULT_T_MAX) + T0).sqrt()
+        });
+        let theta2 = basis.projection_of(&cb, Some(&other)).unwrap();
+        let xi = basis.greville_y();
+        for a in 0..basis.n_y() {
+            for b in 0..basis.n_t_basis() {
+                let got = theta2[basis.index(a, b)];
+                let want = 0.3 - 0.05 * xi[a];
+                assert!((got - want).abs() < 1e-10, "linear-in-u truth at ({a}, {b}): {got} vs {want}");
+            }
+        }
     }
 
     #[test]

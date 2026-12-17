@@ -47,8 +47,8 @@ use super::adjoint::{adjoint_stream, AdjointWorkspace};
 use super::bspline::{project_onto_bounds, BSplineLocalVol, BasisCache};
 use super::european_surface::{european_prices_backward, otm_implied_vol, IvError};
 use super::grid::{
-    effective_rates, forward_at_levels, n_t_default, n_t_fine, MarketSlice, Mesh, N_X_DEFAULT,
-    N_X_FINE,
+    effective_rates, forward_at_levels, n_t_default, n_t_fine, n_x_for_expiry, MarketSlice, Mesh,
+    N_X_DEFAULT, N_X_FINE, SIGMA_REF_DEFAULT,
 };
 use super::solver::{price_only, solve_into, Mode, QuoteSpec, Solution, Workspace, RHO_DEFAULT};
 use super::vol_field::{NodeField, VolField};
@@ -333,6 +333,13 @@ pub struct CalibrationConfig {
     pub lambdas: Option<(f64, f64)>,
     /// Maximum alpha levels of the linear path in [`linearized_step`].
     pub max_linear_levels: usize,
+    /// Starting carry vector of the nonlinear calibration (one entry per
+    /// expiry interval, projected onto `q_bounds`); `None` starts at the
+    /// prior `capture.q`. Only the starting point moves: the carry prior
+    /// of the objective stays `capture.q` (e.g. an intraday warm start
+    /// passes the previous capture's `q*` here and keeps the prior).
+    /// Ignored when `carry_frozen`.
+    pub q_start: Option<Vec<f64>>,
 }
 
 impl CalibrationConfig {
@@ -361,6 +368,7 @@ impl CalibrationConfig {
             plateau_fraction: 0.01,
             lambdas: None,
             max_linear_levels: 24,
+            q_start: None,
         }
     }
 
@@ -428,16 +436,19 @@ pub enum RateInput<'a> {
     DiscountFactors(&'a (dyn Fn(f64) -> f64 + Sync)),
 }
 
-/// The meshes of one capture: a shared log-spot grid, one time grid per
-/// expiry (with the cash dividends), the per-step market slices at the
-/// current carry vector, and the carry intervals `[T_{k-1}, T_k)`.
+/// The meshes of one capture: log-spot grids on a shared half-width (the
+/// spatial resolution refined per expiry, see [`n_x_for_expiry`]), one
+/// time grid per expiry (with the cash dividends), the per-step market
+/// slices at the current carry vector, and the carry intervals
+/// `[T_{k-1}, T_k)`.
 #[derive(Debug, Clone)]
 pub struct CaptureMeshes {
     /// Spot.
     pub s0: f64,
     /// Half-width of the log-spot grid.
     pub half_width: f64,
-    /// Spatial intervals.
+    /// Base spatial intervals (the per-expiry count is `meshes[e].n_x`,
+    /// at least this; see [`CaptureMeshes::n_x_of`]).
     pub n_x: usize,
     /// Expiries in years, strictly increasing.
     pub expiries: Vec<f64>,
@@ -454,10 +465,14 @@ pub struct CaptureMeshes {
 }
 
 impl CaptureMeshes {
-    /// Build the meshes: `n_x` intervals on `[ln s0 - half_width, ln s0 +
-    /// half_width]`, `n_t_of(T)` uniform steps per expiry, the dividends
-    /// inserted, per-step rates from `rates`, carry `q[k]` on interval
-    /// `k`.
+    /// Build the meshes: at least `n_x` intervals on `[ln s0 - half_width,
+    /// ln s0 + half_width]` (refined per expiry by [`n_x_for_expiry`] at
+    /// the default `sigma_ref` [`SIGMA_REF_DEFAULT`], so that short
+    /// expiries keep `CELLS_PER_SD` cells per `sigma sqrt(T)`), `n_t_of(T)` uniform
+    /// steps per expiry, the dividends inserted, per-step rates from
+    /// `rates`, carry `q[k]` on interval `k`. See
+    /// [`CaptureMeshes::new_with_sigma_ref`] to pass the capture's ATM vol
+    /// or to build uniform meshes.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         s0: f64,
@@ -469,6 +484,44 @@ impl CaptureMeshes {
         q: &[f64],
         n_t_of: &dyn Fn(f64) -> usize,
     ) -> Result<Self, RustyQLibError> {
+        Self::new_with_sigma_ref(
+            s0,
+            half_width,
+            n_x,
+            expiries,
+            dividends,
+            rates,
+            q,
+            n_t_of,
+            Some(SIGMA_REF_DEFAULT),
+        )
+    }
+
+    /// [`CaptureMeshes::new`] with the reference volatility of the
+    /// per-expiry spatial refinement: `Some(sigma_ref)` gives expiry `e`
+    /// `n_x_for_expiry(n_x, half_width, T_e, sigma_ref)` intervals (pass
+    /// the capture's ATM vol); `None` gives every expiry exactly `n_x`
+    /// intervals (the uniform meshes of earlier versions).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_sigma_ref(
+        s0: f64,
+        half_width: f64,
+        n_x: usize,
+        expiries: &[f64],
+        dividends: &[(f64, f64)],
+        rates: RateInput<'_>,
+        q: &[f64],
+        n_t_of: &dyn Fn(f64) -> usize,
+        sigma_ref: Option<f64>,
+    ) -> Result<Self, RustyQLibError> {
+        if let Some(sr) = sigma_ref {
+            if !(sr.is_finite() && sr > 0.0) {
+                return Err(RustyQLibError::invalid_input(
+                    "sigma_ref",
+                    format!("reference volatility must be positive and finite, got {sr}"),
+                ));
+            }
+        }
         if expiries.is_empty() {
             return Err(RustyQLibError::invalid_input(
                 "expiries",
@@ -490,9 +543,15 @@ impl CaptureMeshes {
                 format!("{} carries for {} expiries", q.len(), expiries.len()),
             ));
         }
+        // per-expiry spatial resolution on the shared half-width; every
+        // per-mesh structure (basis caches, node fields, workspaces, support
+        // bins) is sized from its own mesh, so no stride is shared
         let meshes = expiries
             .iter()
-            .map(|&t| Mesh::new(s0, half_width, n_x, t, n_t_of(t), dividends))
+            .map(|&t| {
+                let n_x_e = sigma_ref.map_or(n_x, |sr| n_x_for_expiry(n_x, half_width, t, sr));
+                Mesh::new(s0, half_width, n_x_e, t, n_t_of(t), dividends)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let mut intervals = Vec::with_capacity(expiries.len());
         let mut lo = 0.0;
@@ -548,6 +607,37 @@ impl CaptureMeshes {
             q,
             &n_t_default,
         )
+    }
+
+    /// [`CaptureMeshes::standard`] with the reference volatility of the
+    /// per-expiry spatial refinement (e.g. the capture's ATM vol).
+    pub fn standard_with_sigma_ref(
+        s0: f64,
+        half_width: f64,
+        expiries: &[f64],
+        dividends: &[(f64, f64)],
+        rates: RateInput<'_>,
+        q: &[f64],
+        sigma_ref: f64,
+    ) -> Result<Self, RustyQLibError> {
+        Self::new_with_sigma_ref(
+            s0,
+            half_width,
+            N_X_DEFAULT,
+            expiries,
+            dividends,
+            rates,
+            q,
+            &n_t_default,
+            Some(sigma_ref),
+        )
+    }
+
+    /// Spatial intervals of the mesh of expiry `e` (at least
+    /// [`CaptureMeshes::n_x`]; larger for refined short expiries).
+    #[inline]
+    pub fn n_x_of(&self, e: usize) -> usize {
+        self.meshes[e].n_x
     }
 
     /// The fine reference mesh for synthetic truth: [`N_X_FINE`] intervals
@@ -699,6 +789,12 @@ pub struct CalibrationFlags {
     pub alpha_unbracketed_above: bool,
     /// The level cap was hit before the discrepancy.
     pub max_levels_reached: bool,
+    /// [`linearized_step`] only: the linear discrepancy rose from one
+    /// level to the next before reaching the target (the clamped linear
+    /// path is not monotone in `alpha`); the descent stopped there and
+    /// `alpha_lin` is the argmin-discrepancy level (set together with
+    /// `discrepancy_not_reached`).
+    pub linear_turnaround: bool,
     /// Cholesky failures of the damped normal matrix (each increased
     /// `lambda_LM`).
     pub cholesky_failures: usize,
@@ -812,7 +908,9 @@ impl CalibrationResult {
 
     /// First-order prediction `J^A_i . (theta - theta_ref) / nu^A_i` of
     /// the American implied-vol change from `theta_ref` to the solution,
-    /// from the final rows (the `pred_at_star` column of the study).
+    /// from the final rows: the linearized sigma^A shift only. It is NOT
+    /// the first-order identification error `E` at the solution (that
+    /// needs the European kernels too): see [`first_order_error`].
     pub fn prediction_from(&self, theta_ref: &[f64]) -> Vec<f64> {
         (0..self.prices.len())
             .map(|i| dot(self.row_theta(i), &self.theta) - dot(self.row_theta(i), theta_ref))
@@ -942,6 +1040,52 @@ impl Linearized {
             })
             .collect()
     }
+}
+
+/// The first-order identification error at a surface `theta`:
+/// `E_i ~ J^A_i . theta / nu^A_i - J^E_i . theta / nu^E_i`, the difference
+/// of the American- and European-kernel averages of the surface, with
+/// both Jacobians and vegas taken at `theta` (e.g. the M2 rows of a
+/// [`CalibrationResult`] and one [`jacobian_rows`] pass with
+/// [`Mode::European`] at the same `theta` and carry).
+///
+/// `rows_a` / `rows_e` are `N x n_cols_a` / `N x n_cols_e` row-major
+/// (`dF/dtheta` first, then any carry columns, which are ignored); the
+/// first `theta.len()` columns of each row are used. Because the B-spline
+/// basis is a partition of unity, `sum_m J_im = nu_i` and each normalized
+/// kernel integrates to one: a constant shift of `theta` cancels in the
+/// difference. `NaN` where either vega is not positive.
+pub fn first_order_error(
+    rows_a: &[f64],
+    n_cols_a: usize,
+    vega_a: &[f64],
+    rows_e: &[f64],
+    n_cols_e: usize,
+    vega_e: &[f64],
+    theta: &[f64],
+) -> Vec<f64> {
+    let m = theta.len();
+    let n = vega_a.len();
+    assert!(
+        vega_e.len() == n
+            && n_cols_a >= m
+            && n_cols_e >= m
+            && rows_a.len() == n * n_cols_a
+            && rows_e.len() == n * n_cols_e,
+        "first_order_error: inconsistent row / vega / theta sizes"
+    );
+    (0..n)
+        .map(|i| {
+            let (va, ve) = (vega_a[i], vega_e[i]);
+            if va > 0.0 && ve > 0.0 {
+                let ja = &rows_a[i * n_cols_a..i * n_cols_a + m];
+                let je = &rows_e[i * n_cols_e..i * n_cols_e + m];
+                dot(ja, theta) / va - dot(je, theta) / ve
+            } else {
+                f64::NAN
+            }
+        })
+        .collect()
 }
 
 // ── Small linear algebra ─────────────────────────────────────────────────
@@ -1106,10 +1250,14 @@ impl<'a> Engine<'a> {
         for (mesh, mk) in capture.meshes.iter().zip(&capture.markets) {
             mk.validate(mesh)?;
         }
-        // longest meshes first: the work per quote is proportional to the
-        // step count and varies ~6x across the tenor mix
+        // largest meshes first: the work per quote is proportional to the
+        // node count (steps x nodes; the nodes vary per expiry) and varies
+        // ~6x across the tenor mix
         let mut orig: Vec<usize> = (0..quotes.len()).collect();
-        orig.sort_by_key(|&i| std::cmp::Reverse(capture.meshes[quotes[i].expiry_index].n_steps()));
+        orig.sort_by_key(|&i| {
+            let mesh = &capture.meshes[quotes[i].expiry_index];
+            std::cmp::Reverse(mesh.n_steps() * mesh.n_nodes())
+        });
         let sorted: Vec<Quote> = orig.iter().map(|&i| quotes[i].clone()).collect();
         let specs: Vec<QuoteSpec> = sorted
             .iter()
@@ -1761,7 +1909,25 @@ fn calibrate_core(
     };
     let mut theta = surface.theta.clone();
     project_onto_bounds(&mut theta, cfg.bounds.0, cfg.bounds.1);
-    let q = capture.q.clone();
+    // the starting carry: the prior unless a start is supplied (the prior
+    // of the objective, ctx.q_prior, is capture.q either way)
+    let q = match (&cfg.q_start, carry_free) {
+        (Some(qs), true) => {
+            if qs.len() != capture.n_expiries() || qs.iter().any(|v| !v.is_finite()) {
+                return Err(RustyQLibError::invalid_input(
+                    "q_start",
+                    format!(
+                        "expected {} finite carries, got {qs:?}",
+                        capture.n_expiries()
+                    ),
+                ));
+            }
+            let mut qs = qs.clone();
+            project_onto_bounds(&mut qs, cfg.q_bounds.0, cfg.q_bounds.1);
+            qs
+        }
+        _ => capture.q.clone(),
+    };
     let mut flags = CalibrationFlags::default();
 
     engine.run(&theta, &q)?;
@@ -2114,8 +2280,14 @@ pub fn gauss_newton_step(
 /// theta_0)` from the cold `alpha_0` down by `cfg.alpha_ratio`, stopping
 /// at the first alpha whose linear discrepancy `sum (r_0 + J delta)_i^2`
 /// (two-sided in-sample, step clamped to the bounds) meets the target,
-/// then one bisection in `log alpha`. Returns `theta_lin`, `alpha_lin`, the
-/// path and the rows of both Jacobians.
+/// then one bisection in `log alpha`. The clamped linear discrepancy is
+/// not monotone in alpha: the descent also stops at the first level whose
+/// discrepancy exceeds the previous level's (`flags.linear_turnaround`),
+/// and when the target is never met (`flags.discrepancy_not_reached`) the
+/// argmin-discrepancy level is returned, not the last one evaluated.
+/// Returns `theta_lin`, `alpha_lin`, the path and the rows of both
+/// Jacobians. [`gauss_newton_step`] at `alpha_lin` reproduces `theta_lin`
+/// in every case.
 pub fn linearized_step(
     quotes: &[Quote],
     capture: &CaptureMeshes,
@@ -2176,7 +2348,11 @@ pub fn linearized_step(
 
     let mut alpha = cold_alpha0(&jtj, &ctx.q_mat, ctx.m);
     let mut path = Vec::new();
+    // the reached level, or (target not reached) the argmin-discrepancy
+    // level: the clamped linear discrepancy is not monotone in alpha, so
+    // the last level evaluated can be far worse than the best one
     let mut best: Option<(f64, Vec<f64>, Vec<f64>)> = None;
+    let mut best_disc = f64::INFINITY;
     let mut prev_alpha: Option<f64> = None;
     let mut prev_disc = f64::INFINITY;
     let mut reached = false;
@@ -2192,10 +2368,21 @@ pub fn linearized_step(
             active_set_switches: 0,
             kind: PathKind::Level,
         });
-        best = Some((alpha, theta_t, q_t));
         if disc <= target {
+            best = Some((alpha, theta_t, q_t));
             reached = true;
             break;
+        }
+        // turnaround: the descent stopped helping (the clamped step left
+        // the region where the linearization is meaningful); keep the
+        // argmin level and stop
+        if level > 0 && disc > prev_disc {
+            flags.linear_turnaround = true;
+            break;
+        }
+        if disc < best_disc || best.is_none() {
+            best_disc = disc;
+            best = Some((alpha, theta_t, q_t));
         }
         if cfg.noise_floor.is_some()
             && level > 0
@@ -2234,6 +2421,9 @@ pub fn linearized_step(
         }
     } else {
         flags.discrepancy_not_reached = true;
+        if let Some((a, _, _)) = &best {
+            alpha = *a;
+        }
     }
     path.sort_by(|a, b| {
         b.alpha

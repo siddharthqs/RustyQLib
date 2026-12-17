@@ -8,7 +8,10 @@
 //! - [`core`] — shared building blocks: traits ([`core::traits::Instrument`]),
 //!   quotes, discount curves, calendars, interpolation and data models
 //! - [`equity`] — equity options, forwards and futures with Black-Scholes,
-//!   binomial, Monte Carlo and finite-difference engines
+//!   binomial, Monte Carlo and finite-difference engines, and volatility
+//!   econometrics on spot returns ([`equity::volatility`]: GARCH / GJR /
+//!   EGARCH by maximum likelihood, realized measures, HAR-RV, Realized
+//!   GARCH, variance forecasts and their evaluation)
 //! - [`bonds`] — fixed income: US Treasury notes/bonds and bills with
 //!   street-convention analytics (accrued interest, price/yield,
 //!   duration, convexity, DV01), money-market instruments (deposits,
@@ -111,3 +114,7 @@ pub use crate::rates::{
     SwaptionVolSurface, VanillaSwap, Vasicek,
 };
 pub use crate::validation::martingale::{martingale_report, MartingaleConfig, MartingaleReport};
+pub use crate::equity::volatility::{
+    GarchFit, GarchModel, GarchSpec, HarFit, HarSpec, RealizedGarchFit, RealizedGarchSpec,
+    VarianceSpec,
+};

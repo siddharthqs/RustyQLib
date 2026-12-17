@@ -263,14 +263,14 @@ pub fn solution(option: &EquityOption) -> FdSolution {
 /// instead of a re-solve per Greek: the base solve yields the price plus
 /// delta/gamma/theta for free, the two vol-bumped solves yield vega, vanna
 /// and zomma together, two rate bumps yield rho, and two spot-bumped
-/// solves yield charm — nine solves in total. Each number is produced by
+/// solves yield charm — seven solves in total. Each number is produced by
 /// exactly the same solves and arithmetic as its accessor above.
 pub fn pricing_result(option: &EquityOption) -> crate::core::results::PricingResult {
     use crate::core::results::{Greeks, PricingResult};
     let hv = VOL_BUMP;
     let hr = RATE_BUMP;
     let hs = option.market.spot.value() * SPOT_REL_BUMP;
-    // the nine grid solves are independent: run them on the rayon pool
+    // the seven grid solves are independent: run them on the rayon pool
     // (values are the same solves as the sequential code, bit for bit)
     let ((base, (vol_up, vol_down)), ((rate_up, rate_down), (spot_up, spot_down))) = rayon::join(
         || {

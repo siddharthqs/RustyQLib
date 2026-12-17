@@ -465,8 +465,11 @@ pub(crate) struct AadGreeks {
 /// Asian, lookback, forward-start — the continuous ones), and dynamics
 /// with a tape-safe stepping recursion: GBM under any scheme
 /// ([`gbm_aad_greeks`]), Heston through the full-truncation recursion
-/// ([`heston_aad_greeks`]). Local vol stays with the bump stencils (its
-/// surface interpolation is not on the tape), and discontinuous payoffs
+/// ([`heston_aad_greeks`]). Local vol, rough Bergomi and SABR stay with
+/// the bump stencils: local vol's surface interpolation is not on the
+/// tape, rough Bergomi's whole-path Cholesky draw has no per-step
+/// recursion to tape, and SABR has no taped stepping recursion. And
+/// discontinuous payoffs
 /// (barrier, binary, autocallable) never opt in because the
 /// almost-everywhere derivative of their indicator is zero.
 pub(crate) fn aad_greeks(option: &EquityOption) -> Option<AadGreeks> {

@@ -4,6 +4,9 @@
 //! - [`contracts`] — what you can trade (payoffs and product logic)
 //! - [`engines`] — how it gets priced (numerical and analytic methods)
 //! - [`models`] — dynamics and volatility structure
+//! - [`volatility`] — volatility econometrics on spot returns: the GARCH
+//!   family, realized measures, HAR-RV and Realized GARCH, forecasts and
+//!   their evaluation
 //! - [`service`] — JSON batch entry points
 //! - top level — the cross-cutting spine: [`market`], [`builder`],
 //!   [`greeks`], [`portfolio`], [`utils`]
@@ -25,6 +28,7 @@ pub mod contracts;
 pub mod engines;
 pub mod models;
 pub mod service;
+pub mod volatility;
 
 // Flat-path compatibility re-exports.
 pub use contracts::{

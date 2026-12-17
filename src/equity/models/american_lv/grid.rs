@@ -95,6 +95,41 @@ pub fn half_width(
     diffusive.max(low).max(high)
 }
 
+/// Spatial cells per local standard deviation `sigma_ref sqrt(T)` that the
+/// per-expiry refinement [`n_x_for_expiry`] targets. Measured on the
+/// skewed case-(c) surface at one week (n_t = 40, K = 92..108) against a
+/// converged Dupire march: 12 cells give 3.75 vol bp, 14 give 3.1, 16 give
+/// 2.65 (the remaining ~1.5 bp is the time discretization); 16 keeps the
+/// 1w backward European vols within 3 bp.
+pub const CELLS_PER_SD: f64 = 16.0;
+/// Default reference volatility of the per-expiry refinement.
+pub const SIGMA_REF_DEFAULT: f64 = 0.25;
+
+/// Spatial intervals of the mesh of one expiry on a grid of half-width
+/// `half_width`: `clamp(ceil(2 L CELLS_PER_SD / (sigma_ref sqrt(T))),
+/// n_x_base, max(n_x_base, N_X_FINE))`, rounded up to an even count when
+/// refined (so that `x0 = ln S0` stays on a node). With a shared
+/// half-width set by the strike range, a one-week expiry at `n_x = 400`
+/// has only ~5 cells per `sigma sqrt(T)`; the refinement restores
+/// [`CELLS_PER_SD`] there at a small cost (short expiries have few time
+/// steps). Returns
+/// `n_x_base` for non-finite or non-positive inputs.
+pub fn n_x_for_expiry(n_x_base: usize, half_width: f64, t_expiry: f64, sigma_ref: f64) -> usize {
+    let raw = 2.0 * half_width * CELLS_PER_SD / (sigma_ref * t_expiry.sqrt());
+    if !(raw.is_finite() && raw > 0.0) {
+        return n_x_base;
+    }
+    let want = (raw.ceil() as usize).min(N_X_FINE);
+    if want <= n_x_base {
+        return n_x_base;
+    }
+    if want % 2 == 1 {
+        want + 1
+    } else {
+        want
+    }
+}
+
 /// Whether the central first-difference keeps the row an M-matrix row:
 /// `|mu| dx <= sigma^2` with `mu = r - q - sigma^2/2` the log drift
 /// (equivalently `|r - q - sigma^2/2| dx <= sigma^2`). Rows that fail

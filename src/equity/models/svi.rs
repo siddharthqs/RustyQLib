@@ -70,9 +70,9 @@ pub type SviFit = crate::equity::models::calibration::Fit<SviParams>;
 ///   constrained least squares and only `(m, sigma)` need a numerical
 ///   search — a 2-D landscape mild enough for a grid seed plus
 ///   Nelder-Mead. Deterministic and start-point free, and the
-///   constraint box (`a >= 0`, `|d| <= c`, `c + |d| <= 4 sigma / t`)
-///   enforces non-negative variance and Lee's wing bound by
-///   construction — which matters when fits are repeated under bumped
+///   constraint box (`a >= 0`, `|d| <= c`, `c + |d| <= 4 sigma`)
+///   enforces non-negative variance and the Rogers-Tehranchi wing-slope
+///   bound by construction — which matters when fits are repeated under bumped
 ///   surfaces for Greeks, where basin-hopping between fits shows up as
 ///   noise.
 /// - [`QuasiExplicitThenLm`](Self::QuasiExplicitThenLm): the
@@ -261,9 +261,9 @@ impl SviParams {
         let weight_sum: f64 = weights.iter().sum();
         let w_target: Vec<(f64, f64)> = quotes.iter().map(|&(k, v)| (k, v * v * t)).collect();
         let (params, iterations, converged) = match method {
-            SviCalibration::QuasiExplicit => Self::fit_qe(&w_target, weights, t),
+            SviCalibration::QuasiExplicit => Self::fit_qe(&w_target, weights),
             SviCalibration::QuasiExplicitThenLm => {
-                let (start, _, _) = Self::fit_qe(&w_target, weights, t);
+                let (start, _, _) = Self::fit_qe(&w_target, weights);
                 Self::fit_lm(&w_target, weights, Some(start))
             }
             SviCalibration::LevenbergMarquardt => Self::fit_lm(&w_target, weights, None),
@@ -352,7 +352,7 @@ impl SviParams {
     /// Zeliade's quasi-explicit fit on the total-variance targets: a
     /// deterministic grid seed then Nelder-Mead over `(m, ln sigma)`,
     /// with `(a, d, c)` solved exactly per trial by [`qe_inner`].
-    fn fit_qe(w_target: &[(f64, f64)], weights: &[f64], t: f64) -> (SviParams, usize, bool) {
+    fn fit_qe(w_target: &[(f64, f64)], weights: &[f64]) -> (SviParams, usize, bool) {
         let (k_min, k_max) = w_target
             .iter()
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(k, _)| {
@@ -360,7 +360,7 @@ impl SviParams {
             });
         let span = (k_max - k_min).max(0.1);
         let objective = |m: f64, sigma: f64| {
-            qe_inner(w_target, weights, m, sigma, 4.0 * sigma / t)
+            qe_inner(w_target, weights, m, sigma, SVI_SLOPE_CAP * sigma)
                 .map(|(_, sse)| sse)
                 .unwrap_or(f64::INFINITY)
         };
@@ -403,11 +403,11 @@ impl SviParams {
             }
         }
         let (_, m, sigma, converged) = best.unwrap_or((cells[0].0, cells[0].1, cells[0].2, false));
-        let ([a, d, c], m, sigma) = qe_inner(w_target, weights, m, sigma, 4.0 * sigma / t)
+        let ([a, d, c], m, sigma) = qe_inner(w_target, weights, m, sigma, SVI_SLOPE_CAP * sigma)
             .map(|(x, _)| (x, m, sigma))
             .or_else(|| {
                 let (_, m0, s0) = cells[0];
-                qe_inner(w_target, weights, m0, s0, 4.0 * s0 / t).map(|(x, _)| (x, m0, s0))
+                qe_inner(w_target, weights, m0, s0, SVI_SLOPE_CAP * s0).map(|(x, _)| (x, m0, s0))
             })
             .expect("quasi-explicit inner solve failed on the seed grid");
         let (b, rho) = if c <= 1e-12 {
@@ -429,13 +429,22 @@ impl SviParams {
     }
 }
 
+/// Wing-slope cap on the total-variance SVI fit: `b (1 + |rho|) <= 4`,
+/// i.e. `c + |d| <= 4 sigma` in the quasi-explicit variables. This is the
+/// Rogers-Tehranchi bound `|dw/dk| <= 4` that De Marco and Martini
+/// impose. Because `w` is already total variance it holds at every
+/// maturity with no `1/t` (that factor belongs to the implied-variance
+/// form of SVI). Lee's moment formula is stricter in the far wings, where
+/// the slope may not exceed 2, so the box is necessary but not sufficient.
+const SVI_SLOPE_CAP: f64 = 4.0;
+
 /// The quasi-explicit inner solve (De Marco & Martini 2009): for fixed
 /// `(m, sigma)` total variance is linear in `x = (a, d, c)` with
 /// `d = rho b sigma`, `c = b sigma`, so the best fit is a tiny convex
 /// least squares (per-quote weights on the squared residuals) over the
 /// no-arbitrage box `a in [0, max w]`, `c >= 0`, `|d| <= c` and
-/// `c + |d| <= slope_cap` (Lee's wing bound, `slope_cap = 4 sigma / t`
-/// on total variance). Solved exactly by active-set enumeration: the
+/// `c + |d| <= slope_cap` (the wing-slope bound, `slope_cap = 4 sigma`
+/// on total variance; see [`SVI_SLOPE_CAP`]). Solved exactly by active-set enumeration: the
 /// unconstrained normal equations first, otherwise every KKT system
 /// over the seven constraint faces, keeping the feasible candidate with
 /// the smallest sum of squares. Returns `(x, sse)` against the
@@ -478,8 +487,8 @@ fn qe_inner(
         ([0.0, 0.0, -1.0], 0.0),       // c >= 0   (b >= 0)
         ([0.0, 1.0, -1.0], 0.0),       // d <= c   (rho <= 1)
         ([0.0, -1.0, -1.0], 0.0),      // -d <= c  (rho >= -1)
-        ([0.0, 1.0, 1.0], slope_cap),  // c + d <= cap (Lee, call wing)
-        ([0.0, -1.0, 1.0], slope_cap), // c - d <= cap (Lee, put wing)
+        ([0.0, 1.0, 1.0], slope_cap),  // c + d <= cap (call wing)
+        ([0.0, -1.0, 1.0], slope_cap), // c - d <= cap (put wing)
     ];
     let feasible = |x: &[f64; 3]| {
         faces
@@ -1736,9 +1745,9 @@ mod tests {
         let p = fit.params;
         assert!(p.validate().is_ok(), "{p:?}");
         assert!(p.a >= 0.0, "a {}", p.a);
-        // Lee's wing bound b (1 + |rho|) <= 4/t, up to mapping tolerance
+        // wing-slope bound b (1 + |rho|) <= 4, up to mapping tolerance
         assert!(
-            p.b * (1.0 + p.rho.abs()) <= 4.0 / t + 1e-6,
+            p.b * (1.0 + p.rho.abs()) <= SVI_SLOPE_CAP + 1e-6,
             "b(1+|rho|) = {}",
             p.b * (1.0 + p.rho.abs())
         );

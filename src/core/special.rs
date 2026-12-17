@@ -1,8 +1,11 @@
 //! Special functions the pricing formulas need beyond the normal
 //! distribution: the log-gamma function, the regularized incomplete
-//! gamma `P(a, x)` (the chi-square CDF in disguise), and the noncentral
+//! gamma `P(a, x)` (the chi-square CDF in disguise), the noncentral
 //! chi-square CDF that prices bond options under square-root (CIR)
-//! dynamics.
+//! dynamics, and the regularized incomplete beta `I_x(a, b)` behind the
+//! Student-t CDF that the volatility econometrics
+//! ([`equity::volatility`](crate::equity::volatility)) and its Student-t innovations
+//! need.
 
 /// `ln Gamma(x)` for `x > 0` (Lanczos, ~1e-15 relative).
 pub fn ln_gamma(x: f64) -> f64 {
@@ -139,10 +142,154 @@ pub fn noncentral_chi_square_cdf(x: f64, k: f64, lambda: f64) -> f64 {
     total.clamp(0.0, 1.0)
 }
 
+/// `ln B(a, b) = ln Gamma(a) + ln Gamma(b) - ln Gamma(a + b)` for
+/// `a, b > 0`.
+pub fn ln_beta(a: f64, b: f64) -> f64 {
+    ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b)
+}
+
+/// Lentz continued fraction for the incomplete beta (Numerical Recipes
+/// `betacf`), valid and fast for `x < (a + 1) / (a + b + 2)`.
+fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
+    let tiny = 1e-300;
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < tiny {
+        d = tiny;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+    for m in 1..=10_000 {
+        let m = m as f64;
+        let m2 = 2.0 * m;
+        // even step
+        let aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < tiny {
+            d = tiny;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < tiny {
+            c = tiny;
+        }
+        d = 1.0 / d;
+        h *= d * c;
+        // odd step
+        let aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < tiny {
+            d = tiny;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < tiny {
+            c = tiny;
+        }
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() < 1e-15 {
+            break;
+        }
+    }
+    h
+}
+
+/// The regularized incomplete beta `I_x(a, b) = B(x; a, b) / B(a, b)`
+/// for `a, b > 0` and `x` in `[0, 1]`: the continued fraction on
+/// whichever side of the seam `x = (a + 1) / (a + b + 2)` converges,
+/// through the symmetry `I_x(a, b) = 1 - I_{1-x}(b, a)`. NaN on an
+/// invalid shape or a NaN `x`.
+pub fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
+    if !(a > 0.0 && b > 0.0) || x.is_nan() {
+        return f64::NAN;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let ln_front = a * x.ln() + b * (1.0 - x).ln() - ln_beta(a, b);
+    if x < (a + 1.0) / (a + b + 2.0) {
+        (ln_front.exp() * beta_continued_fraction(a, b, x) / a).clamp(0.0, 1.0)
+    } else {
+        (1.0 - ln_front.exp() * beta_continued_fraction(b, a, 1.0 - x) / b).clamp(0.0, 1.0)
+    }
+}
+
+/// The Student-t CDF with `nu > 0` degrees of freedom (the classical,
+/// non-standardized t), through the incomplete beta:
+/// `P(T <= t) = 1 - I_{nu / (nu + t^2)}(nu / 2, 1 / 2) / 2` for `t >= 0`.
+pub fn student_t_cdf(t: f64, nu: f64) -> f64 {
+    if !(nu > 0.0) || t.is_nan() {
+        return f64::NAN;
+    }
+    if t.is_infinite() {
+        return if t > 0.0 { 1.0 } else { 0.0 };
+    }
+    let x = nu / (nu + t * t);
+    let tail = 0.5 * regularized_incomplete_beta(0.5 * nu, 0.5, x);
+    if t >= 0.0 {
+        1.0 - tail
+    } else {
+        tail
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::utils::norm_cdf;
+
+    #[test]
+    fn incomplete_beta_matches_closed_forms_and_symmetry() {
+        // I_x(1, b) = 1 - (1 - x)^b, I_x(a, 1) = x^a
+        for x in [0.05_f64, 0.3, 0.5, 0.8, 0.99] {
+            assert!(
+                (regularized_incomplete_beta(1.0, 3.5, x) - (1.0 - (1.0 - x).powf(3.5))).abs()
+                    < 1e-13,
+                "x={x}"
+            );
+            assert!(
+                (regularized_incomplete_beta(2.5, 1.0, x) - x.powf(2.5)).abs() < 1e-13,
+                "x={x}"
+            );
+            // symmetry across the seam
+            let lhs = regularized_incomplete_beta(2.0, 7.0, x);
+            let rhs = 1.0 - regularized_incomplete_beta(7.0, 2.0, 1.0 - x);
+            assert!((lhs - rhs).abs() < 1e-13, "x={x}: {lhs} vs {rhs}");
+        }
+        // I_{1/2}(a, a) = 1/2 by symmetry
+        assert!((regularized_incomplete_beta(4.3, 4.3, 0.5) - 0.5).abs() < 1e-13);
+        assert_eq!(regularized_incomplete_beta(2.0, 3.0, 0.0), 0.0);
+        assert_eq!(regularized_incomplete_beta(2.0, 3.0, 1.0), 1.0);
+        assert!(regularized_incomplete_beta(0.0, 3.0, 0.5).is_nan());
+        assert!(regularized_incomplete_beta(2.0, 3.0, f64::NAN).is_nan());
+        // ln B(2, 3) = ln(1/12)
+        assert!((ln_beta(2.0, 3.0) - (1.0_f64 / 12.0).ln()).abs() < 1e-13);
+    }
+
+    #[test]
+    fn student_t_cdf_hits_cauchy_tabulated_and_normal_limits() {
+        // nu = 1 is the Cauchy distribution: F(t) = 1/2 + atan(t) / pi
+        for t in [-5.0_f64, -1.0, 0.0, 0.3, 2.0, 40.0] {
+            let cauchy = 0.5 + t.atan() / std::f64::consts::PI;
+            assert!((student_t_cdf(t, 1.0) - cauchy).abs() < 1e-13, "t={t}");
+        }
+        // tabulated: P(T_3 <= 1) = 0.80449889..., P(T_5 <= 2.015) ~ 0.95
+        assert!((student_t_cdf(1.0, 3.0) - 0.804_498_890_522_114_8).abs() < 1e-12);
+        assert!((student_t_cdf(2.015_048_372_669_157, 5.0) - 0.95).abs() < 1e-9);
+        // large nu approaches the normal
+        for t in [-2.0_f64, -0.5, 1.0, 2.5] {
+            assert!((student_t_cdf(t, 1e7) - norm_cdf(t)).abs() < 1e-6, "t={t}");
+        }
+        assert_eq!(student_t_cdf(f64::INFINITY, 4.0), 1.0);
+        assert_eq!(student_t_cdf(f64::NEG_INFINITY, 4.0), 0.0);
+        assert!(student_t_cdf(1.0, 0.0).is_nan());
+    }
 
     #[test]
     fn ln_gamma_hits_factorials_and_the_half_integers() {

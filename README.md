@@ -58,7 +58,7 @@ Each has its own guide:
 
 | Module | Covers |
 |---|---|
-| **[`src/equity`](src/equity/README.md)** | Equity derivatives — 10 pricing engines, 20+ payoffs, and the volatility model zoo (local vol, Heston, Bates, SABR, SLV, rough Bergomi, SVI/SSVI/eSSVI) |
+| **[`src/equity`](src/equity/README.md)** | Equity derivatives — 10 pricing engines, 20+ payoffs, the volatility model zoo (local vol, Heston, Bates, SABR, SLV, rough Bergomi, SVI/SSVI/eSSVI), and [volatility econometrics on spot returns](src/equity/volatility/README.md) (GARCH family, realized measures, HAR-RV, Realized GARCH) |
 | **[`src/bonds`](src/bonds/README.md)** | Fixed income — Treasury and corporate bonds, bills, FRNs, futures basis, convertibles, credit, and curve bootstrapping |
 | **[`src/rates`](src/rates/README.md)** | Interest rates — swaps, OIS, basis swaps, fed funds and SOFR futures with full leg conventions; multi-curve calibration with market-quote PV01; swaptions and caps/floors under Vasicek / Hull-White with normal and Black vols |
 | **[`src/cmdty`](src/cmdty/README.md)** | Commodities — swaps, APOs, spread options, swaptions; Bachelier and shifted-lognormal models for underlyings that print negative |
@@ -81,6 +81,13 @@ feeds).
   and double-barrier corridors, Asians, lookbacks, choosers, autocallables and
   Phoenix notes, cliquets and Napoleons, accumulators, variance/gamma/corridor
   swaps, and multi-asset rainbows.
+- **Volatility econometrics on equity spot** — the GARCH family (GARCH, GJR,
+  EGARCH; normal, Student-t, GED) fitted by maximum likelihood with robust
+  standard errors, realized measures from intraday returns and OHLC bars,
+  HAR-RV and Realized GARCH, multi-step variance forecasts and their term
+  structure, and a forecast-evaluation toolkit (QLIKE, Diebold-Mariano,
+  Mincer-Zarnowitz, residual diagnostics) cross-checked against the Python
+  `arch` package.
 - **Market-standard infrastructure** — discount curves (discount factors as
   the source of truth), vol surfaces (strike, moneyness, FX delta), robust
   implied vol, day counts, and holiday calendars with business-day conventions

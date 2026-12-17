@@ -13,10 +13,12 @@
 //! ~1e-6 in price and validated against Monte Carlo in the tests.
 //!
 //! Monte Carlo pricing of the same payoffs monitors **discretely** on
-//! the simulation grid, so it sits *below* these continuous forms for
-//! max-based payoffs (above for min-based) by the O(sigma sqrt(dt))
-//! extremum gap — the tests assert direction and convergence rather
-//! than pretending the two conventions coincide.
+//! the simulation grid: the sampled maximum sits below the continuous
+//! one and the sampled minimum above it, by the O(sigma sqrt(dt))
+//! extremum gap. Either way the payoff shrinks, so every discretely
+//! monitored price sits *below* these continuous forms — the tests
+//! assert direction and convergence rather than pretending the two
+//! conventions coincide.
 
 use crate::core::trade::PutOrCall;
 use crate::core::utils::{norm_cdf, ContractStyle};

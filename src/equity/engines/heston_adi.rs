@@ -23,8 +23,9 @@
 //! Boundaries: Dirichlet in `x` refreshed each layer with the discounted
 //! forward payoff (the 1-D engine's convention); at `v = 0` the PDE
 //! degenerates to its own outflow equation (one-sided `kappa theta V_v`);
-//! at `v = v_max` the standard `V_v = 0` closure reduces the row to a
-//! 1-D equation at variance `v_max`.
+//! at `v = v_max` a Neumann `V_v = 0` closure (a common choice; In 't
+//! Hout and Foulon impose a Dirichlet value there instead) reduces the
+//! row to a 1-D equation at variance `v_max`.
 //!
 //! Vega bumps follow the library's Heston convention — a parallel shift
 //! of `sqrt(v0)` and `sqrt(theta)` — so the whole FD Greek suite

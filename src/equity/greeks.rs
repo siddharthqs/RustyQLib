@@ -23,8 +23,8 @@
 //!
 //! The batch entry point [`pricing_result`] shares evaluations across
 //! Greeks through a reprice cache: one Monte Carlo `price()` costs 17
-//! simulations instead of 28, one finite-difference `price()` costs 9
-//! solves instead of ~16.
+//! simulations instead of 28, one finite-difference `price()` costs 7
+//! grid solves for its nine Greeks instead of ~16.
 //!
 //! Within the bump route, engines expose **native fast paths** where
 //! their structure allows a better estimator than a stencil:

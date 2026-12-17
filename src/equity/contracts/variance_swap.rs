@@ -17,9 +17,11 @@
 //! variance strikes trade above ATM vol squared.
 //!
 //! The volatility swap (paying realized vol) needs the distribution,
-//! not just the expectation: under GBM the exact fair strike is the
-//! chi-distribution mean `sigma * sqrt(2/n) * Gamma((n+1)/2) /
-//! Gamma(n/2)` — below `sigma` for finite sampling by Jensen.
+//! not just the expectation: under GBM with zero-mean log returns the
+//! fair strike is the chi-distribution mean `sigma * sqrt(2/n) *
+//! Gamma((n+1)/2) / Gamma(n/2)` — below `sigma` for finite sampling by
+//! Jensen. The log-return drift is ignored (see
+//! [`volatility_swap_strike_gbm`]).
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -199,10 +201,17 @@ pub fn realized_corridor_variance(
     sum / n as f64 * periods_per_year
 }
 
-/// Exact fair **volatility**-swap strike under GBM with `observations`
+/// Fair **volatility**-swap strike under GBM with `observations`
 /// sampling dates: `sigma sqrt(2/n) Gamma((n+1)/2)/Gamma(n/2)`, the
 /// mean of the chi distribution — strictly below `sigma`, converging to
 /// it as sampling densifies.
+///
+/// Exact for zero-mean log returns. Under GBM each log return also
+/// carries the drift `mu dt`, `mu = r - q - sigma^2/2`, and with no mean
+/// subtraction the realized variance becomes a *noncentral* chi-square
+/// (noncentrality `n mu^2 dt / sigma^2`). To first order that raises the
+/// strike by a relative `mu^2 dt / (2 sigma^2)`, about 1e-5 at daily
+/// sampling for ordinary rates and vols, so the drift is ignored here.
 pub fn volatility_swap_strike_gbm(sigma: f64, observations: usize) -> f64 {
     assert!(sigma > 0.0 && observations >= 1);
     let n = observations as f64;

@@ -10,7 +10,9 @@
 //!   **delta-gamma-vega-theta** from the aggregated Greeks and **full
 //!   revaluation** through the book's repricer, on shared spot/vol
 //!   scenarios so their difference isolates the Taylor error;
-//! - [`volatility`]: realized and EWMA (RiskMetrics) estimators;
+//! - [`volatility`]: realized and EWMA (RiskMetrics) point estimators
+//!   (the full GARCH / realized-measure toolkit lives in
+//!   [`crate::equity::volatility`]);
 //! - [`performance`]: max drawdown, Sharpe and Sortino ratios;
 //! - [`backtest`]: the Kupiec proportion-of-failures VaR backtest;
 //! - [`stress`]: TOML-configured **stress MtM** — named shock scenarios

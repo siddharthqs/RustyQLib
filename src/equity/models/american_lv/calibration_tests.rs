@@ -4,9 +4,10 @@
 //! one-sided intrinsic quotes, carry recovery, the SPEC 1.8 synthetic
 //! recovery of case (c), and the wall-clock of one 500-quote Jacobian.
 //!
-//! Profile note: the recovery test uses `n_x = 200` for the working mesh
-//! and `n_x = 800` for the truth in the debug (test) profile to stay
-//! under ~70 s, with the sigma^E and 5%-support reconstruction tolerances
+//! Profile note: the recovery test uses uniform meshes with `n_x = 200`
+//! for the working mesh and `n_x = 800` for the truth in the debug (test)
+//! profile to stay under ~70 s (release: the study's per-expiry refined
+//! meshes on the base `n_x = 400` and the fine reference), with the sigma^E and 5%-support reconstruction tolerances
 //! relaxed (20 bp, 1.0 vol pt) to match the coarser mesh; in `--release`
 //! it uses the study's `n_x = 400` and the fine reference `n_x = 1600`
 //! with the SPEC 1.8 tolerances (5 bp, 0.5 vol pt) — the release run is
@@ -19,8 +20,9 @@ use crate::equity::models::american_lv::vol_field::{CallbackVol, FlatVol};
 
 const S0: f64 = 100.0;
 
-/// A flat-rate capture with `q` on every interval and `n_x` intervals,
-/// `n_t_of` steps per expiry.
+/// A flat-rate capture with `q` on every interval and (at least) `n_x`
+/// intervals, refined per expiry at the default `sigma_ref` (the
+/// [`CaptureMeshes::new`] meshes), `n_t_of` steps per expiry.
 fn capture_with(
     expiries: &[f64],
     r: f64,
@@ -29,10 +31,44 @@ fn capture_with(
     n_t_of: &dyn Fn(f64) -> usize,
     dividends: &[(f64, f64)],
 ) -> CaptureMeshes {
+    capture_sigma_ref(
+        expiries,
+        r,
+        q,
+        n_x,
+        n_t_of,
+        dividends,
+        Some(SIGMA_REF_DEFAULT),
+    )
+}
+
+/// [`capture_with`] with exactly `n_x` intervals on every expiry: the
+/// small debug-profile problems whose purpose is not the short-expiry
+/// resolution keep their cost.
+fn capture_uniform(
+    expiries: &[f64],
+    r: f64,
+    q: f64,
+    n_x: usize,
+    n_t_of: &dyn Fn(f64) -> usize,
+    dividends: &[(f64, f64)],
+) -> CaptureMeshes {
+    capture_sigma_ref(expiries, r, q, n_x, n_t_of, dividends, None)
+}
+
+fn capture_sigma_ref(
+    expiries: &[f64],
+    r: f64,
+    q: f64,
+    n_x: usize,
+    n_t_of: &dyn Fn(f64) -> usize,
+    dividends: &[(f64, f64)],
+    sigma_ref: Option<f64>,
+) -> CaptureMeshes {
     let t_max = *expiries.last().unwrap();
     let l = half_width(0.35, t_max, 0.1, S0, 0.6 * S0, 1.5 * S0);
     let qs = vec![q; expiries.len()];
-    CaptureMeshes::new(
+    CaptureMeshes::new_with_sigma_ref(
         S0,
         l,
         n_x,
@@ -41,6 +77,7 @@ fn capture_with(
         RateInput::Flat(r),
         &qs,
         n_t_of,
+        sigma_ref,
     )
     .unwrap()
 }
@@ -300,7 +337,7 @@ struct Small {
 
 fn small_problem(with_intrinsic_and_held_out: bool) -> Small {
     let expiries = [1.0 / 12.0, 0.25, 0.5];
-    let cap = capture_with(
+    let cap = capture_uniform(
         &expiries,
         0.04,
         0.01,
@@ -406,6 +443,83 @@ fn first_gauss_newton_step_at_alpha_lin_equals_theta_lin_to_1e_8() {
         max_abs_diff(&pe, &lin.prices_e) < 1e-12,
         "European prices from the pass equal the backward solver"
     );
+}
+
+/// `CalibrationConfig::q_start` moves the starting carry only: the prior
+/// term of the objective still measures `q - capture.q`, a warm start at
+/// `(theta*, q*)` reproduces the converged discrepancy without any LM
+/// step, and frozen carry ignores it.
+#[test]
+fn carry_start_moves_only_the_starting_point() {
+    let Small {
+        cap,
+        quotes,
+        surface,
+    } = small_problem(false);
+    let mut cfg = CalibrationConfig::american();
+    cfg.jacobian_budget = 30;
+    let res = calibrate_american(&quotes, &cap, &surface, &cfg, None, None).unwrap();
+    let q_star = res.q.clone();
+    assert!(
+        max_abs_diff(&q_star, &cap.q) > 1e-6,
+        "the carry moved away from its prior: {q_star:?} vs {:?}",
+        cap.q
+    );
+    // one Jacobian pass, no LM step: the result is the starting point
+    let mut cfg1 = cfg.clone();
+    cfg1.jacobian_budget = 1;
+    cfg1.max_alpha_levels = 1;
+    let warm = surface.clone().with_theta(res.theta.clone()).unwrap();
+    let cold_q = calibrate_american(&quotes, &cap, &warm, &cfg1, Some(res.alpha), None).unwrap();
+    assert_eq!(cold_q.q, cap.q, "without q_start the carry starts at the prior");
+    cfg1.q_start = Some(q_star.clone());
+    let warm_q = calibrate_american(&quotes, &cap, &warm, &cfg1, Some(res.alpha), None).unwrap();
+    assert!(max_abs_diff(&warm_q.q, &q_star) == 0.0, "carry starts at q_start");
+    assert!(
+        (warm_q.discrepancy - res.discrepancy).abs() <= 1e-9 * res.discrepancy.max(1.0),
+        "a warm start at (theta*, q*) reproduces the discrepancy: {} vs {}",
+        warm_q.discrepancy,
+        res.discrepancy
+    );
+    assert!(
+        cold_q.discrepancy > warm_q.discrepancy,
+        "the prior carry fits worse: {} vs {}",
+        cold_q.discrepancy,
+        warm_q.discrepancy
+    );
+    // the prior term is still measured from capture.q
+    let prior: f64 = q_star
+        .iter()
+        .zip(&cap.q)
+        .map(|(a, b)| ((a - b) / cfg.q_scale).powi(2))
+        .sum::<f64>()
+        * cfg.beta_carry;
+    let fit: f64 = quotes
+        .iter()
+        .zip(&warm_q.residuals)
+        .filter(|(q, _)| q.in_fit())
+        .map(|(_, r)| r * r)
+        .sum();
+    let rest = warm_q.objective - fit - res.alpha * warm_q.regularizer;
+    assert!(
+        (rest - prior).abs() <= 1e-8 * prior.max(1e-12),
+        "carry prior term {rest} vs beta sum((q - q_prior)/scale)^2 = {prior}"
+    );
+    // projection onto the carry bounds, length validation, frozen carry
+    let mut wild = q_star.clone();
+    wild[0] = 0.9;
+    cfg1.q_start = Some(wild);
+    let clamped = calibrate_american(&quotes, &cap, &warm, &cfg1, Some(res.alpha), None).unwrap();
+    assert_eq!(clamped.q[0], cfg.q_bounds.1, "q_start projected onto q_bounds");
+    cfg1.q_start = Some(vec![0.0; cap.n_expiries() + 1]);
+    assert!(
+        calibrate_american(&quotes, &cap, &warm, &cfg1, Some(res.alpha), None).is_err(),
+        "wrong length rejected"
+    );
+    cfg1.q_start = Some(q_star.clone());
+    cfg1.carry_frozen = true;
+    let frozen = calibrate_american(&quotes, &cap, &warm, &cfg1, Some(res.alpha), None).unwrap();
+    assert_eq!(frozen.q, cap.q, "frozen carry ignores q_start");
 }
 
 #[test]
@@ -518,12 +632,12 @@ fn tiny_end_to_end_calibration_with_one_sided_intrinsic_and_held_out_quotes() {
 fn free_carry_recovers_a_two_percent_dividend_yield_from_a_zero_prior_to_20_bp() {
     let expiries = [0.25, 0.5, 1.0];
     let n_t = |t: f64| ((t * 120.0).ceil() as usize).max(20);
-    let truth_cap = capture_with(&expiries, 0.04, 0.02, 100, &n_t, &[]);
+    let truth_cap = capture_uniform(&expiries, 0.04, 0.02, 100, &n_t, &[]);
     let strikes: Vec<f64> = (0..9).map(|i| 80.0 + 5.0 * i as f64).collect();
     let truth = FlatVol(0.25);
     let quotes = quotes_from_truth(&truth_cap, &strikes, &truth, 0.01, Spread::Spy);
     // the calibration starts from a zero carry prior
-    let cap = capture_with(&expiries, 0.04, 0.0, 100, &n_t, &[]);
+    let cap = capture_uniform(&expiries, 0.04, 0.0, 100, &n_t, &[]);
     let surface = BSplineLocalVol::with_defaults(0.25, cap.f_ref_table()).unwrap();
     let mut cfg = CalibrationConfig::american();
     cfg.noise_floor = Some(1e-4 * S0);
@@ -580,13 +694,279 @@ fn free_carry_recovers_a_two_percent_dividend_yield_from_a_zero_prior_to_20_bp()
     }
 }
 
+/// Short-expiry mesh resolution: on a capture whose shared half-width is
+/// set by the long expiries, the one-week mesh is refined per expiry so
+/// that backward European prices on the skewed case-(c) surface agree
+/// with a converged dense Dupire march to 3 vol bp at K = 92..108.
+#[test]
+fn one_week_backward_european_vols_match_dupire_forward_on_the_refined_mesh() {
+    use crate::equity::models::american_lv::european_surface::{
+        dupire_forward, log_strike_grid, DupireConfig, ForwardMarket,
+    };
+    let (r, q) = (0.04, 0.02);
+    let expiries = [1.0 / 52.0, 1.0 / 12.0, 1.0];
+    let t_max = *expiries.last().unwrap();
+    let l = half_width(0.35, t_max, 0.1, S0, 0.6 * S0, 1.5 * S0);
+    let qs = vec![q; expiries.len()];
+    let truth = case_c(r, q);
+    let build = |sigma_ref: Option<f64>| {
+        CaptureMeshes::new_with_sigma_ref(
+            S0,
+            l,
+            N_X_DEFAULT,
+            &expiries,
+            &[],
+            RateInput::Flat(r),
+            &qs,
+            &n_t_default,
+            sigma_ref,
+        )
+        .unwrap()
+    };
+    let refined = CaptureMeshes::standard(S0, l, &expiries, &[], RateInput::Flat(r), &qs).unwrap();
+    let uniform = build(None);
+    let n_1w = refined.n_x_of(0);
+    assert_eq!(
+        n_1w,
+        n_x_for_expiry(N_X_DEFAULT, l, expiries[0], SIGMA_REF_DEFAULT)
+    );
+    assert!(
+        n_1w > N_X_DEFAULT && n_1w.is_multiple_of(2),
+        "1w refined to an even count: {n_1w}"
+    );
+    assert_eq!(refined.n_x_of(2), N_X_DEFAULT, "1y keeps the base count");
+    assert_eq!(refined.n_x, N_X_DEFAULT, "the base count is recorded");
+    assert!(uniform.meshes.iter().all(|m| m.n_x == N_X_DEFAULT));
+    let x0 = S0.ln();
+    for mesh in &refined.meshes {
+        let j = mesh.x.iter().position(|&x| (x - x0).abs() < 1e-12);
+        assert!(
+            j.is_some(),
+            "x0 on a node of the {}-interval mesh",
+            mesh.n_x
+        );
+    }
+    // a larger reference vol refines less
+    let atm = build(Some(0.5));
+    assert!(atm.n_x_of(0) < n_1w && atm.n_x_of(0) >= N_X_DEFAULT);
+
+    let strikes: Vec<f64> = (0..=16).map(|i| 92.0 + i as f64).collect();
+    let quotes: Vec<Quote> = strikes
+        .iter()
+        .map(|&k| Quote::from_mid(k, expiries[0], 0, PutOrCall::Put, 1.0, 0.01))
+        .collect();
+    let market = ForwardMarket::flat(S0, r, q);
+    let k_grid = log_strike_grid(S0, 1.0, 1600);
+    let cfg = DupireConfig {
+        max_dt: 1.0 / 1460.0,
+        ..DupireConfig::default()
+    };
+    let dense = dupire_forward(&truth, &market, &k_grid, &expiries[..1], &cfg).unwrap();
+    let worst = |cap: &CaptureMeshes| -> f64 {
+        let pe = european_prices(&quotes, cap, &truth).unwrap();
+        let iv = european_implied_vols(&quotes, cap, &pe);
+        let mut worst = 0.0f64;
+        for (k, v) in strikes.iter().zip(iv) {
+            let a = v.unwrap();
+            let b = dense.implied_vol_at(0, *k).unwrap();
+            worst = worst.max((a - b).abs() * 1e4);
+        }
+        worst
+    };
+    let (w_refined, w_uniform) = (worst(&refined), worst(&uniform));
+    eprintln!(
+        "1w backward European vs Dupire, K = 92..108 (L = {l:.3}): refined n_x {n_1w}: {w_refined:.2} bp; uniform n_x {N_X_DEFAULT}: {w_uniform:.2} bp"
+    );
+    assert!(
+        w_refined < 3.0,
+        "refined 1w sigma^E vs Dupire: {w_refined} bp"
+    );
+    assert!(
+        w_refined < w_uniform,
+        "the refinement reduces the 1w error ({w_refined} vs {w_uniform} bp)"
+    );
+}
+
+/// Deterministic standard normals (64-bit LCG + Box-Muller).
+fn normals(seed: u64, n: usize) -> Vec<f64> {
+    let mut s = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mut uniform = move || {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((s >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    (0..n)
+        .map(|_| {
+            let (u1, u2) = (uniform(), uniform());
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        })
+        .collect()
+}
+
+/// The reviewer's failure mode of M1: on a noisy chain whose discrepancy
+/// target is unreachable the clamped linear discrepancy turns around as
+/// alpha falls (the clamped step leaves the linear regime), and the last
+/// level evaluated is garbage. The linear step must stop at the
+/// turnaround, return the argmin level, and M2 warm-started from it must
+/// do no worse than a cold start within the same budget.
+#[test]
+fn linear_step_returns_the_argmin_level_when_the_target_is_unreachable() {
+    let t0 = Instant::now();
+    let expiries = [1.0 / 12.0, 0.25, 0.5];
+    let n_t = |t: f64| ((t * 120.0).ceil() as usize).max(12);
+    let cap = capture_uniform(&expiries, 0.04, 0.01, 100, &n_t, &[]);
+    let truth = CallbackVol::new(|x: f64, t: f64| {
+        let y = x - (S0.ln() + 0.03 * t);
+        (0.22 - 0.30 * y + 0.5 * y * y + 0.02 * (-t / 0.2).exp()).clamp(0.08, 0.8)
+    });
+    let strikes: Vec<f64> = (0..17).map(|i| 80.0 + 2.5 * i as f64).collect();
+    let clean = quotes_from_truth(&cap, &strikes, &truth, 0.01, Spread::Uniform);
+    // noise of 1.6 half-spreads on every two-sided quote: the truth's own
+    // discrepancy is ~2.6 N_eff, far above tau N_eff = N_eff
+    let z = normals(7, clean.len());
+    let quotes: Vec<Quote> = clean
+        .iter()
+        .zip(&z)
+        .map(|(q, &e)| {
+            if q.at_intrinsic {
+                return q.clone();
+            }
+            let s = q.half_spread;
+            Quote::from_mid(
+                q.strike,
+                q.t,
+                q.expiry_index,
+                q.right,
+                q.mid + 1.6 * s * e,
+                s,
+            )
+        })
+        .collect();
+    let surface = BSplineLocalVol::with_defaults(0.22, cap.f_ref_table()).unwrap();
+    let mut cfg = CalibrationConfig::american();
+    cfg.carry_frozen = true;
+    cfg.tau = 1.0;
+    cfg.jacobian_budget = 24;
+    let mode = Mode::American { rho: cfg.rho };
+    let lin = linearized_step(&quotes, &cap, &surface, &cfg, mode).unwrap();
+    let levels: Vec<&PathPoint> = lin
+        .path
+        .iter()
+        .filter(|p| p.kind == PathKind::Level)
+        .collect();
+    let argmin = levels
+        .iter()
+        .min_by(|a, b| a.discrepancy.partial_cmp(&b.discrepancy).unwrap())
+        .unwrap();
+    let last = levels.last().unwrap();
+    eprintln!(
+        "noisy linear path ({} quotes, target {:.1}): {}",
+        quotes.len(),
+        lin.discrepancy_target,
+        levels
+            .iter()
+            .map(|p| format!("{:.2e}:{:.1}", p.alpha, p.discrepancy))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    assert!(
+        lin.flags.discrepancy_not_reached && lin.flags.linear_turnaround,
+        "flags {:?}",
+        lin.flags
+    );
+    assert!(
+        argmin.discrepancy > lin.discrepancy_target,
+        "the target is unreachable"
+    );
+    assert_eq!(lin.alpha_lin, argmin.alpha, "alpha_lin is the argmin level");
+    assert!(
+        last.discrepancy > argmin.discrepancy,
+        "the path turned around: last {} vs argmin {}",
+        last.discrepancy,
+        argmin.discrepancy
+    );
+    // the per-alpha Gauss-Newton identity holds at the returned level
+    let (theta_gn, _) =
+        gauss_newton_step(&quotes, &cap, &surface, &cfg, mode, lin.alpha_lin).unwrap();
+    let diff = max_abs_diff(&theta_gn, &lin.theta_lin);
+    assert!(
+        diff <= 1e-8 * max_abs(&lin.theta_lin),
+        "GN identity: {diff}"
+    );
+    // M2 warm-started at the argmin level vs a cold start, same budget
+    let warm = surface.clone().with_theta(lin.theta_lin.clone()).unwrap();
+    let res_warm =
+        calibrate_american(&quotes, &cap, &warm, &cfg, Some(16.0 * lin.alpha_lin), None).unwrap();
+    let res_cold = calibrate_american(&quotes, &cap, &surface, &cfg, None, None).unwrap();
+    eprintln!(
+        "  M2 warm: discrepancy {:.1} in {} Jacobians (alpha* {:.2e}); cold: {:.1} in {} Jacobians (alpha* {:.2e}); {:.1} s",
+        res_warm.discrepancy,
+        res_warm.jacobians,
+        res_warm.alpha,
+        res_cold.discrepancy,
+        res_cold.jacobians,
+        res_cold.alpha,
+        t0.elapsed().as_secs_f64()
+    );
+    assert!(res_warm.jacobians <= cfg.jacobian_budget);
+    assert!(
+        res_warm.discrepancy <= res_cold.discrepancy * (1.0 + 1e-6),
+        "warm {} vs cold {}",
+        res_warm.discrepancy,
+        res_cold.discrepancy
+    );
+}
+
 /// SPEC 1.8: synthetic case (c), noiseless, truth on the fine mesh,
 /// M1 then M2 on the working mesh with the noise-floor rule.
 #[test]
 fn recovery_of_synthetic_case_c_from_noiseless_quotes() {
+    recovery_case_c(&|sigma0, f_ref| BSplineLocalVol::with_defaults(sigma0, f_ref).unwrap());
+}
+
+/// The same recovery with the time-scaled coordinate `u = y / sqrt(t +
+/// 1/52)`: 24 functions uniform on u in [-2, 1.5] (measured 2026-10-02:
+/// 0.25 vol pt on the 5% and 10% supports, sigma^E 1.9 bp on the resolved
+/// quotes). The study's 32-function variant of the same coordinate measured
+/// 0.50 / 0.51 vol pt on those supports (2.2 bp), at the edge of the 0.5
+/// vol pt criterion: the richer basis follows the working-vs-fine
+/// discretization error of noiseless quotes more closely.
+#[test]
+fn recovery_of_synthetic_case_c_with_the_time_scaled_coordinate() {
+    use crate::equity::models::american_lv::bspline::{DEFAULT_T_BREAKPOINTS, DEFAULT_T_MAX};
+    use crate::equity::models::american_lv::MoneynessCoordinate;
+    recovery_case_c(&|sigma0, f_ref| {
+        BSplineLocalVol::flat_with_coordinate(
+            sigma0,
+            24,
+            -2.0,
+            1.5,
+            &DEFAULT_T_BREAKPOINTS,
+            DEFAULT_T_MAX,
+            f_ref,
+            MoneynessCoordinate::TimeScaled { t0: 1.0 / 52.0 },
+        )
+        .unwrap()
+    });
+}
+
+/// SPEC 1.8 body, for a given basis constructor `(sigma0, f_ref) -> surface`.
+fn recovery_case_c(make_surface: &dyn Fn(f64, Vec<(f64, f64)>) -> BSplineLocalVol) {
     let t0 = Instant::now();
     let release = !cfg!(debug_assertions);
     let (n_x_work, n_x_truth) = if release { (400, 1600) } else { (200, 800) };
+    // release: the study's meshes (refined per expiry); debug: uniform
+    // meshes to stay within the debug time budget
+    type Capture =
+        fn(&[f64], f64, f64, usize, &dyn Fn(f64) -> usize, &[(f64, f64)]) -> CaptureMeshes;
+    let capture_for: Capture = if release {
+        capture_with
+    } else {
+        capture_uniform
+    };
     let (r, q) = (0.04, 0.02);
     let expiries = [
         1.0 / 52.0,
@@ -601,7 +981,7 @@ fn recovery_of_synthetic_case_c_from_noiseless_quotes() {
     ];
     let strikes: Vec<f64> = (0..25).map(|i| 70.0 + 2.5 * i as f64).collect();
     let truth = case_c(r, q);
-    let truth_cap = capture_with(&expiries, r, q, n_x_truth, &n_t_fine, &[]);
+    let truth_cap = capture_for(&expiries, r, q, n_x_truth, &n_t_fine, &[]);
     let quotes = quotes_from_truth(&truth_cap, &strikes, &truth, 0.01, Spread::Uniform);
     let t_truth = t0.elapsed().as_secs_f64();
     let n_two_sided = quotes.iter().filter(|q| q.two_sided_in_fit()).count();
@@ -612,9 +992,9 @@ fn recovery_of_synthetic_case_c_from_noiseless_quotes() {
     );
 
     // working mesh, F_prior = F_true (control), carry frozen at the truth
-    let cap = capture_with(&expiries, r, q, n_x_work, &n_t_default, &[]);
+    let cap = capture_for(&expiries, r, q, n_x_work, &n_t_default, &[]);
     let sigma0 = 0.25;
-    let surface = BSplineLocalVol::with_defaults(sigma0, cap.f_ref_table()).unwrap();
+    let surface = make_surface(sigma0, cap.f_ref_table());
     // the discretization floor, MEASURED: the truth priced on the working
     // mesh against the fine-mesh quotes; the noise-floor delta reproduces
     // 1.1x that discrepancy through sum (delta / s_i)^2
@@ -905,4 +1285,76 @@ fn one_jacobian_pass_of_500_quotes_on_the_working_mesh_is_timed() {
         "Jacobian pass took {:.0} ms",
         second.wall_ms
     );
+}
+
+/// `first_order_error`: the formula on hand-made rows, and on real
+/// American / European Jacobian rows at a non-flat time-scaled surface the
+/// partition of unity (`sum_m J_im = nu_i`) that makes a constant shift
+/// of `theta` cancel.
+#[test]
+fn first_order_error_is_the_kernel_difference_and_shift_invariant() {
+    use crate::equity::models::american_lv::bspline::{DEFAULT_T_BREAKPOINTS, DEFAULT_T_MAX};
+    use crate::equity::models::american_lv::MoneynessCoordinate;
+    // hand-made: two quotes, two coefficients, one carry column
+    let rows_a = [1.0, 3.0, 9.0, 2.0, 2.0, 9.0];
+    let rows_e = [2.0, 2.0, 3.0, 1.0];
+    let (va, ve) = ([4.0, 4.0], [4.0, 4.0]);
+    let theta = [0.2, 0.4];
+    let e = first_order_error(&rows_a, 3, &va, &rows_e, 2, &ve, &theta);
+    assert!((e[0] - ((0.2 + 1.2) / 4.0 - (0.4 + 0.8) / 4.0)).abs() < 1e-15);
+    assert!((e[1] - ((0.4 + 0.8) / 4.0 - (0.6 + 0.4) / 4.0)).abs() < 1e-15);
+    let nan = first_order_error(&rows_a, 3, &[0.0, 4.0], &rows_e, 2, &ve, &theta);
+    assert!(nan[0].is_nan() && nan[1].is_finite());
+
+    // real rows
+    let expiries = [1.0 / 12.0, 0.25, 0.5];
+    let cap = capture_uniform(&expiries, 0.05, 0.01, 120, &|_| 40, &[]);
+    let mut surface = BSplineLocalVol::flat_with_coordinate(
+        0.25,
+        16,
+        -2.0,
+        1.5,
+        &DEFAULT_T_BREAKPOINTS,
+        DEFAULT_T_MAX,
+        cap.f_ref_table(),
+        MoneynessCoordinate::TimeScaled { t0: 1.0 / 52.0 },
+    )
+    .unwrap();
+    let theta: Vec<f64> = (0..surface.len())
+        .map(|m| 0.25 + 0.06 * (0.37 * m as f64).sin())
+        .collect();
+    surface = surface.with_theta(theta.clone()).unwrap();
+    let mut quotes = Vec::new();
+    for (e, &t) in expiries.iter().enumerate() {
+        for k in [85.0, 95.0, 100.0, 105.0, 115.0] {
+            for right in [PutOrCall::Put, PutOrCall::Call] {
+                quotes.push(Quote::from_mid(k, t, e, right, 5.0, 0.05));
+            }
+        }
+    }
+    let cfg = CalibrationConfig::american();
+    let ja = jacobian_rows(&quotes, &cap, &surface, &cfg, Mode::American { rho: cfg.rho }, None).unwrap();
+    let je = jacobian_rows(&quotes, &cap, &surface, &cfg, Mode::European, None).unwrap();
+    let m = theta.len();
+    for (snap, name) in [(&ja, "American"), (&je, "European")] {
+        for i in 0..quotes.len() {
+            let s: f64 = snap.rows[i * snap.n_cols..i * snap.n_cols + m].iter().sum();
+            let v = snap.vegas[i];
+            assert!(
+                (s - v).abs() <= 1e-9 * v.abs().max(1e-6),
+                "{name} quote {i}: row sum {s} vs vega {v}"
+            );
+        }
+    }
+    let e0 = first_order_error(&ja.rows, ja.n_cols, &ja.vegas, &je.rows, je.n_cols, &je.vegas, &theta);
+    let shifted: Vec<f64> = theta.iter().map(|v| v + 0.01).collect();
+    let e1 = first_order_error(&ja.rows, ja.n_cols, &ja.vegas, &je.rows, je.n_cols, &je.vegas, &shifted);
+    let mut n_finite = 0;
+    for (a, b) in e0.iter().zip(&e1) {
+        if a.is_finite() {
+            n_finite += 1;
+            assert!((a - b).abs() < 1e-8, "shift changed E: {a} vs {b}");
+        }
+    }
+    assert!(n_finite >= 20, "{n_finite} finite first-order errors");
 }

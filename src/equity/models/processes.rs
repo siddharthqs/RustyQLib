@@ -372,11 +372,12 @@ impl StochasticProcess for SabrProcess {
         let dw_a = p.rho * dw[0] + rho_perp * dw[1];
         // exact driftless-GBM transition for alpha
         out[1] = alpha * exp(-0.5 * p.nu * p.nu * dt + p.nu * dw_a);
-        // CEV forwards absorb at zero for beta < 1: a floored tiny
-        // forward would explode through alpha * f^(beta-1) (for
-        // beta = 0.5 and f = 1e-12 the frozen lognormal vol is ~1e6
-        // alpha, overflowing exp), so once the path is numerically at
-        // the origin it stays there
+        // CEV forwards absorb at zero for beta < 1: near the origin the
+        // frozen lognormal vol alpha * f^(beta-1) explodes (for
+        // beta = 0.5 and f = 1e-12 it is ~1e6 alpha, and the
+        // -sigma^2 dt / 2 term underflows exp to zero), and at f = 0 it
+        // is infinite and the exponent turns NaN (-inf + inf); so once
+        // the path is numerically at the origin it stays there
         if f <= CEV_ABSORB {
             out[0] = 0.0;
             return;
