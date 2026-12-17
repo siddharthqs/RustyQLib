@@ -338,24 +338,17 @@ impl HullWhite {
     }
 
     /// `int_{t0}^{t1} alpha(u) du`: the deterministic part of the
-    /// integrated short rate — `ln P(0,t0)/P(0,t1)` from the forwards
-    /// plus the integrated convexity term by Simpson quadrature.
+    /// integrated short rate, `ln P(0,t0)/P(0,t1)` from the forwards
+    /// plus the integrated convexity term. The fit to the curve,
+    /// `E[exp(-int_0^T r)] = P(0,T)`, makes the latter exactly
+    /// `(W(0,t1) - W(0,t0)) / 2` with `W` the [`integrated_variance`].
+    ///
+    /// [`integrated_variance`]: Self::integrated_variance
     pub fn integrated_alpha(&self, t0: f64, t1: f64) -> f64 {
         let forwards = (self.curve.df(t0) / self.curve.df(t1)).ln();
-        let n = 32;
-        let h = (t1 - t0) / n as f64;
-        let mut convexity = 0.0;
-        for k in 0..=n {
-            let w = if k == 0 || k == n {
-                1.0
-            } else if k % 2 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-            convexity += w * self.forward_measure_shift(0.0, t0 + k as f64 * h);
-        }
-        forwards + convexity * h / 3.0
+        let convexity =
+            0.5 * (self.integrated_variance(0.0, t1) - self.integrated_variance(0.0, t0));
+        forwards + convexity
     }
 
     /// `alpha(t) = f(0,t) + M(0,t)` — the mean around which the short
@@ -712,13 +705,17 @@ mod tests {
         // constant coefficients: Var(int x) = sigma^2/a^2 [dt - 2B + (1 - e^{-2a dt})/(2a)]
         let m = model();
         let (a, sigma) = (m.a(), m.sigma());
+        // the bracket is O(a^2 dt^3) left over from O(dt) terms, so its
+        // rounding error scales with the prefactor, not with the result:
+        // at dt = 0.25 the f64 closed form is itself off by 2e-11 relative
+        let scale = sigma * sigma / (a * a);
         for dt in [0.25, 1.0, 4.0] {
             let b = (1.0 - (-a * dt).exp()) / a;
-            let closed = sigma * sigma / (a * a)
-                * (dt - 2.0 * b + (1.0 - (-2.0 * a * dt).exp()) / (2.0 * a));
+            let closed = scale * (dt - 2.0 * b + (1.0 - (-2.0 * a * dt).exp()) / (2.0 * a));
+            let w = m.integrated_variance(2.0, 2.0 + dt);
             assert!(
-                (m.integrated_variance(2.0, 2.0 + dt) - closed).abs() < 1e-13 * closed,
-                "W({dt})"
+                (w - closed).abs() < 1e-13 * scale,
+                "W({dt}): {w} vs {closed}"
             );
         }
         // the integral of alpha is the log discount ratio plus convexity,
